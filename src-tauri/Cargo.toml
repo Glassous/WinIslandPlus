@@ -27,10 +27,11 @@ image = { version = "0.25", default-features = false, features = [
 ] }
 ruzstd = "0.8.2"
 ureq = { version = "2", features = ["json"] }
+base64 = "0.22"
+encoding_rs = "0.8"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
-base64 = "0.22"
 raw-window-handle = "0.6"
 windows-future = "0.3"
 windows = { version = "0.62", features = [

@@ -463,6 +463,13 @@ function applyRightStyle(style: PillRightStyle): void {
   mediaPill.setRightStyle(next);
 }
 
+/** 歌词显示选项：逐字高亮（关闭后整句线性推进）。 */
+function applyLyricOptions(settings: IslandSettings): void {
+  mediaCard.setLyricOptions({
+    wordHighlight: settings.LyricsWordHighlight !== false,
+  });
+}
+
 function setExpanded(next: IslandSide | null, animate = true): void {
   if (next === "media" && !media) return;
   if (next === "dsh" && !hasDshContent()) return;
@@ -609,6 +616,7 @@ function bindEvents(): void {
     syncDshContent();
     // 胶囊右侧样式：频谱 / 进度圈 / 歌词三选一，下面的 relayout 会顺带把宽度解算进去
     applyRightStyle(next.PillRightStyle);
+    applyLyricOptions(next);
 
     const updated = metricsFor(next.Size, next.CustomPillWidth);
     const sizeChanged =
@@ -662,6 +670,7 @@ async function init(): Promise<void> {
 
   applyMetrics(metricsFor(boot.Settings.Size, boot.Settings.CustomPillWidth));
   applyRightStyle(boot.Settings.PillRightStyle);
+  applyLyricOptions(boot.Settings);
 
   // 首帧内容先写好，再一次性落位（tween 尚未初始化，会走 snap）
   if (media) {

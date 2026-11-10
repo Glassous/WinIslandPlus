@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   Bootstrap,
   IslandSettings,
+  LyricOffsetStatus,
   ShapeRect,
   UpdateStatus,
 } from "./types";
@@ -57,6 +58,13 @@ export const api = {
   /** 光标在窗口客户区内的位置（CSS px）与左键状态，用于进度条拖动轮询。 */
   cursorProbe: () =>
     call<{ X: number; Y: number; Down: boolean } | null>("cursor_probe"),
+
+  /** 当前曲目的歌词偏移状态（没有在播曲目时 Available 为 false）。 */
+  lyricOffsetStatus: () => call<LyricOffsetStatus>("lyric_offset_status"),
+  /** 直接设置当前曲目的歌词偏移（毫秒，正值让歌词提前）。 */
+  lyricOffsetSet: (offsetMs: number) =>
+    call<LyricOffsetStatus>("lyric_offset_set", { offsetMs }),
+  lyricOffsetReset: () => call<LyricOffsetStatus>("lyric_offset_reset"),
 
   toggleIslandVisible: () => call<boolean>("toggle_island_visible"),
 

@@ -387,6 +387,12 @@ body.settings-body {
   transform: scale(1.06);
 }
 
+/* 不可用（例如没有在播歌曲时的歌词偏移）：只降透明度，不再拦截指针事件 */
+.slider.disabled {
+  opacity: 0.45;
+  pointer-events: none;
+}
+
 .slider.dragging .slider-thumb {
   transform: scale(0.9);
 }

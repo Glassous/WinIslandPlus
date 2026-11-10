@@ -43,7 +43,12 @@ pub fn run() {
     let media = MediaService::new();
     let dsh = DshService::new();
     let lyrics = LyricsService::new();
-    let shared: SharedState = Arc::new(Shared::new(settings, media.clone(), dsh.clone()));
+    let shared: SharedState = Arc::new(Shared::new(
+        settings,
+        media.clone(),
+        dsh.clone(),
+        lyrics.clone(),
+    ));
     let setup_state = shared.clone();
 
     tauri::Builder::default()
@@ -73,8 +78,9 @@ pub fn run() {
             }
 
             setup_state.recompute(&handle);
-            media.start(handle.clone(), lyrics.clone());
+            // 先起歌词线程：媒体线程第一次探测就可能发来检索请求
             lyrics.start(handle.clone());
+            media.start(handle.clone(), lyrics.clone());
             dsh.start(handle.clone());
             tray::create(&handle, &setup_state);
             poller::start(handle.clone(), setup_state.clone());
@@ -124,6 +130,9 @@ pub fn run() {
             commands::toggle_island_visible,
             commands::update_status,
             commands::open_release_page,
+            commands::lyric_offset_status,
+            commands::lyric_offset_set,
+            commands::lyric_offset_reset,
             commands::quit_app,
             commands::frontend_log,
         ])

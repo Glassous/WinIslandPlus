@@ -45,6 +45,43 @@
             </div>
           </div>
 
+          <!-- 歌词 -->
+          <div class="section-header">歌词</div>
+          <div class="card">
+            <div class="card-stack">
+              <div class="row">
+                <div class="row-text">
+                  <div class="row-label">逐字高亮</div>
+                  <div class="row-hint">
+                    按每个字 / 每个词的时间推进高亮；关闭后整句按时间线性推进。
+                    没有逐字时间的歌词会按文字宽度均摊，看起来依然是一点点亮起来。
+                  </div>
+                </div>
+                <div class="row-switch">
+                  <div class="toggle" id="lyricsWordSwitch" data-role="toggle" role="switch" aria-checked="false" tabindex="0"></div>
+                </div>
+              </div>
+
+              <div class="panel" id="lyricOffsetPanel">
+                <div class="panel-head">
+                  <div class="row-label">当前歌曲偏移</div>
+                  <div class="row-value" id="lyricOffsetValue">0.0 秒</div>
+                </div>
+                <div class="slider" id="lyricOffsetSlider" data-role="slider"></div>
+                <div class="row-actions">
+                  <button class="link-button" type="button" id="lyricOffsetReset">重置偏移</button>
+                </div>
+                <div class="row-hint" id="lyricOffsetHint">
+                  还没有在播放的歌曲；开始播放后可以在这里校准这一首的歌词时间。
+                </div>
+                <div class="row-hint">
+                  正数让歌词提前、负数让它延后；按「曲名 + 歌手」分别记忆，切换歌曲时自动套用。
+                  拖动即时生效，不受「保存 / 取消」影响。
+                </div>
+              </div>
+            </div>
+          </div>
+
           <!-- 位置 -->
           <div class="section-header">位置</div>
           <div class="card">

@@ -2,6 +2,7 @@ import { api, events, on } from "../common/ipc";
 import type {
   IslandSettings,
   IslandSizePreset,
+  LyricOffsetStatus,
   PillRightStyle,
   PlacementPreset,
   UpdateStatus,
@@ -34,6 +35,12 @@ const el = {
   widthValue: document.getElementById("widthValue")!,
   idleCollapseDelayPanel: document.getElementById("idleCollapseDelayPanel")!,
   idleCollapseDelayValue: document.getElementById("idleCollapseDelayValue")!,
+  lyricsWordSwitch: document.getElementById("lyricsWordSwitch")!,
+  lyricOffsetPanel: document.getElementById("lyricOffsetPanel")!,
+  lyricOffsetValue: document.getElementById("lyricOffsetValue")!,
+  lyricOffsetSlider: document.getElementById("lyricOffsetSlider")!,
+  lyricOffsetReset: document.getElementById("lyricOffsetReset") as HTMLButtonElement,
+  lyricOffsetHint: document.getElementById("lyricOffsetHint")!,
   hint: document.getElementById("hintText")!,
   version: document.getElementById("versionText")!,
   updateHint: document.getElementById("updateHint")!,
@@ -62,6 +69,11 @@ let autoCollapseSwitch: ToggleSwitch;
 let idleCollapseSwitch: ToggleSwitch;
 let dshSwitch: ToggleSwitch;
 let autoStartSwitch: ToggleSwitch;
+let lyricsWordSwitch: ToggleSwitch;
+let lyricOffsetSlider: Slider;
+
+/** 最近一次手动调整偏移的时刻：轮询刷新状态时不要和用户拖动打架。 */
+let lastOffsetEditAt = 0;
 
 // 设置窗口同样屏蔽右键菜单，避免弹出 WebView2 的默认上下文菜单
 document.addEventListener(
@@ -150,6 +162,33 @@ function formatSize(width: number): string {
 
 function formatSeconds(seconds: number): string {
   return `${Number(seconds.toFixed(1))} 秒`;
+}
+
+/** 歌词偏移的展示：正数让歌词提前、负数让它延后。 */
+function formatOffset(offsetMs: number): string {
+  const seconds = offsetMs / 1000;
+  if (Math.abs(seconds) < 0.05) return "0.0 秒";
+  return `${seconds > 0 ? "+" : ""}${seconds.toFixed(1)} 秒`;
+}
+
+function renderOffsetStatus(status: LyricOffsetStatus): void {
+  el.lyricOffsetPanel.classList.toggle("disabled", !status.Available);
+  lyricOffsetSlider.setEnabled(status.Available);
+
+  if (!status.Available) {
+    el.lyricOffsetValue.textContent = "0.0 秒";
+    el.lyricOffsetHint.textContent = "还没有在播放的歌曲；开始播放后可以在这里校准这一首的歌词时间。";
+    return;
+  }
+
+  lyricOffsetSlider.value = status.OffsetMs / 1000;
+  el.lyricOffsetValue.textContent = formatOffset(status.OffsetMs);
+  const track = status.Artist.trim().length > 0 ? `${status.Title} · ${status.Artist}` : status.Title;
+  el.lyricOffsetHint.textContent = `正在校准：${track}`;
+}
+
+function offsetError(error: unknown): void {
+  void api.log("warn", `歌词偏移调整失败: ${String(error)}`);
 }
 
 function setCustomSizeVisible(visible: boolean): void {
@@ -264,6 +303,29 @@ function buildControls(settings: IslandSettings): void {
     })();
   });
 
+  lyricsWordSwitch = new ToggleSwitch(
+    el.lyricsWordSwitch,
+    settings.LyricsWordHighlight !== false,
+  );
+  lyricsWordSwitch.bindOnChange((value) => {
+    working.LyricsWordHighlight = value;
+    void preview();
+  });
+
+  // 逐曲偏移不属于 IslandSettings：改一次存一次，立即作用到正在播放的那首歌
+  lyricOffsetSlider = new Slider(el.lyricOffsetSlider, -5, 5, 0.1, 0);
+  lyricOffsetSlider.setEnabled(false);
+  lyricOffsetSlider.bindOnChange((value) => {
+    lastOffsetEditAt = Date.now();
+    el.lyricOffsetValue.textContent = formatOffset(value * 1000);
+    void api.lyricOffsetSet(value * 1000).then(renderOffsetStatus, offsetError);
+  });
+
+  el.lyricOffsetReset.addEventListener("click", () => {
+    lastOffsetEditAt = Date.now();
+    void api.lyricOffsetReset().then(renderOffsetStatus, offsetError);
+  });
+
   el.resetPosition.addEventListener("click", () => {
     placementTouched = true;
     working.Placement = "TopCenter";
@@ -351,6 +413,16 @@ async function init(): Promise<void> {
   el.version.textContent = `版本 ${info.Version}  ·  ${info.ExecutablePath}`;
 
   bindUpdateLink();
+
+  // 歌词偏移：打开窗口时取一次，之后每 3 秒跟随当前曲目刷新（拖动期间跳过）
+  const refreshOffset = (): void => {
+    if (Date.now() - lastOffsetEditAt < 1_500) return;
+    void api.lyricOffsetStatus().then(renderOffsetStatus, () => {
+      // 没有媒体会话时后端返回不可用状态，这里静默忽略即可
+    });
+  };
+  refreshOffset();
+  window.setInterval(refreshOffset, 3_000);
 
   // 更新状态独立获取：检测本身出问题不该影响设置窗口的其它功能
   void api.updateStatus().then(renderUpdate, (error) => {

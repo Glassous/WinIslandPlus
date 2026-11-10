@@ -1,12 +1,10 @@
 import { currentPosition, formatRemaining, formatTime, trackKeyOf } from "../common/time";
-import type { LyricsSnapshot, MediaSnapshot } from "../common/types";
+import type { LyricLine, LyricsSnapshot, MediaSnapshot } from "../common/types";
 import {
   activeLineIndex,
-  decodeLyricsHex,
+  displayText,
   lineProgress,
-  parseLrc,
   retimeLyrics,
-  type LyricLine,
 } from "./lyrics";
 import { SeekBar } from "./seekbar";
 
@@ -26,7 +24,7 @@ export interface CardCallbacks {
 
 /** 歌词滚动换位时长（与 `.lyric-roll` 的 transform transition 保持一致）。 */
 const LYRIC_ROLL_MS = 300;
-/** 歌词视口预置的行数：当前句 + 下一句。 */
+/** 歌词视口预置的行数：当前句 + 下一句（一句一行）。 */
 const LYRIC_ROWS = 2;
 /** 歌词行缓存上限：够「切走再切回」用，不会无界增长。 */
 const LYRICS_CACHE_LIMIT = 24;
@@ -38,6 +36,12 @@ interface LyricRow {
   line: HTMLElement;
   base: HTMLElement;
   fill: HTMLElement;
+}
+
+/** 缓存的一条歌词（时间轴与逐曲偏移）。 */
+interface CachedLyrics {
+  lines: LyricLine[];
+  offset: number;
 }
 
 /**
@@ -66,6 +70,8 @@ export class MediaCard {
   private lastPositionMs = 0;
 
   private lyricLines: LyricLine[] = [];
+  /** 该曲目保存的偏移（正值让歌词提前）。 */
+  private lyricOffsetMs = 0;
   private lyricIndex = -1;
   /** 两行视口当前承载的文本，用来判断能不能「滚动换位」而不是硬切。 */
   private lyricRowText: [string, string] = ["", ""];
@@ -76,9 +82,12 @@ export class MediaCard {
   private lyricRollEnd: ((event: TransitionEvent) => void) | null = null;
   private readonly reduceMotion: boolean;
   /** 歌词行缓存：媒体 → 收起 → 重新展开时立刻恢复，不用等后端再回一次。 */
-  private readonly lyricsCache = new Map<string, LyricLine[]>();
+  private readonly lyricsCache = new Map<string, CachedLyrics>();
   /** 当前句变化时通知外层（胶囊歌词模式）。 */
   private readonly onLyricLine?: (text: string) => void;
+
+  /** 逐字 / 逐词推进高亮（设置项）。 */
+  private wordHighlight = true;
 
   constructor(root: HTMLElement, callbacks: CardCallbacks) {
     this.onLyricLine = callbacks.onLyricLine;
@@ -119,6 +128,16 @@ export class MediaCard {
 
   get seek(): SeekBar {
     return this.seekBar;
+  }
+
+  /** 应用歌词显示选项（逐字高亮），改动立刻反映在当前句上。 */
+  setLyricOptions(options: { wordHighlight: boolean }): void {
+    const changed = this.wordHighlight !== options.wordHighlight;
+    this.wordHighlight = options.wordHighlight;
+
+    if (changed && this.lyricIndex >= 0) {
+      this.paintProgress(this.currentProgress());
+    }
   }
 
   update(snapshot: MediaSnapshot | null, positionMs?: number): void {
@@ -203,18 +222,17 @@ export class MediaCard {
    */
   setLyrics(snapshot: LyricsSnapshot): void {
     const key = trackKeyOf(snapshot);
-    const text = snapshot.Lrc ?? (snapshot.LrcHex ? decodeLyricsHex(snapshot.LrcHex) : "");
-    // 带上曲名：QQ / 网易云的歌词开头常有「歌名 - 歌手」这行头部信息，解析时丢掉
-    const lines = text.length > 0 ? parseLrc(text, 0, snapshot.Title) : [];
+    const lines = snapshot.Lines ?? [];
+    const offset = Number.isFinite(snapshot.OffsetMs) ? snapshot.OffsetMs : 0;
 
-    this.cacheLyrics(key, lines);
+    this.cacheLyrics(key, { lines, offset });
 
     if (key !== this.currentKey) return;
     if (lines.length === 0) {
       this.resetLyrics(snapshot.AlbumTitle);
       return;
     }
-    this.applyLyrics(lines);
+    this.applyLyrics(lines, offset);
   }
 
   /** 按播放位置推进歌词（由 80ms 进度循环驱动，与是否展开无关）。 */
@@ -222,15 +240,28 @@ export class MediaCard {
     if (this.lyricLines.length === 0) return;
     this.lastPositionMs = positionMs;
 
-    const index = activeLineIndex(this.lyricLines, positionMs);
+    const position = positionMs + this.lyricOffsetMs;
+    const index = activeLineIndex(this.lyricLines, position);
     if (index !== this.lyricIndex) {
       this.lyricIndex = index;
-      this.showLineAt(index);
+      this.showLineAt(index, true);
     }
 
     if (index >= 0) {
-      this.paintProgress(lineProgress(this.lyricLines[index], positionMs));
+      this.paintProgress(this.progressAt(this.lyricLines[index], position));
     }
+  }
+
+  private currentProgress(): number {
+    if (this.lyricIndex < 0) return 0;
+    const line = this.lyricLines[this.lyricIndex];
+    return line ? this.progressAt(line, this.lastPositionMs + this.lyricOffsetMs) : 0;
+  }
+
+  /** 句内进度；间奏（只有一个音符）不做抽丝，避免半个字形被点亮。 */
+  private progressAt(line: LyricLine, positionMs: number): number {
+    if (line.Interlude || line.Text.length === 0) return 0;
+    return lineProgress(line, positionMs, this.wordHighlight);
   }
 
   private setPlayingState(playing: boolean): void {
@@ -238,7 +269,17 @@ export class MediaCard {
     this.playButton.classList.toggle("playing", playing);
   }
 
-  private applyLyrics(lines: LyricLine[]): void {
+  private applyLyrics(lines: LyricLine[], offset: number): void {
+    // 偏移微调会重新推一次同样的文档：只更新时间轴位置，不重置当前句
+    const sameDocument = this.sameDocument(lines);
+
+    this.lyricOffsetMs = offset;
+
+    if (sameDocument) {
+      this.tickLyrics(this.lastPositionMs);
+      return;
+    }
+
     this.lyricLines = lines;
     this.lyricIndex = -1;
     retimeLyrics(lines, this.durationMs);
@@ -247,17 +288,33 @@ export class MediaCard {
     this.tickLyrics(this.lastPositionMs);
   }
 
+  private sameDocument(next: readonly LyricLine[]): boolean {
+    const current = this.lyricLines;
+    if (current === next) return true;
+    if (current.length === 0 || current.length !== next.length) return false;
+
+    for (let index = 0; index < current.length; index++) {
+      const left = current[index];
+      const right = next[index];
+      if (left.StartMs !== right.StartMs || left.Text !== right.Text) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
   /** 切歌 / 回到某首歌时：先看缓存，有就立刻恢复，没有才退回专辑名占位。 */
   private restoreLyrics(key: string): void {
     const cached = this.lyricsCache.get(key);
-    if (cached && cached.length > 0) {
-      this.applyLyrics(cached);
+    if (cached && cached.lines.length > 0) {
+      this.applyLyrics(cached.lines, cached.offset);
       return;
     }
     this.resetLyrics(this.album);
   }
 
-  private cacheLyrics(key: string, lines: LyricLine[]): void {
+  private cacheLyrics(key: string, lyrics: CachedLyrics): void {
     if (key.length === 0) return;
 
     if (this.lyricsCache.size >= LYRICS_CACHE_LIMIT && !this.lyricsCache.has(key)) {
@@ -265,25 +322,25 @@ export class MediaCard {
       if (!oldest.done) this.lyricsCache.delete(oldest.value);
     }
 
-    this.lyricsCache.set(key, lines);
+    this.lyricsCache.set(key, lyrics);
   }
 
   /** 切到第 index 句（-1 表示首句之前）。 */
-  private showLineAt(index: number): void {
-    const current = index >= 0 ? displayText(this.lyricLines[index]) : "";
+  private showLineAt(index: number, animate: boolean): void {
+    const line = index >= 0 ? this.lyricLines[index] : null;
+    const current = displayText(line);
 
     const nextIndex = index + 1;
-    const next =
-      nextIndex >= 0 && nextIndex < this.lyricLines.length
-        ? displayText(this.lyricLines[nextIndex])
-        : "";
+    const nextLine =
+      nextIndex >= 0 && nextIndex < this.lyricLines.length ? this.lyricLines[nextIndex] : null;
+    const next = displayText(nextLine);
 
     this.onLyricLine?.(current);
-    this.showLine(current, next, true);
+    this.showLine(current, next, animate);
   }
 
   /**
-   * 换句：视口里上行是当前句、下行是下一句。
+   * 换句：视口里上行是当前句、下行是下一句（一句一行）。
    * 下行正好就是新的当前句时整卷上移一行（上下句滚动换位），
    * 否则（跳转、切歌、首帧）直接归位，避免闪过一句错词。
    */
@@ -340,6 +397,7 @@ export class MediaCard {
     if (this.lyricRows.length < LYRIC_ROWS) return;
 
     this.lyricRowText = [current, next];
+
     this.setText(this.lyricRows[0], current);
     this.setText(this.lyricRows[1], next);
     this.lyricRows[0].line.classList.add("is-current");
@@ -348,7 +406,7 @@ export class MediaCard {
 
     // 文本换人时必须同步重置高亮层：否则新句会继承上一句的 clip-path（往往已经接近满格），
     // 表现为「先整句点亮，再退回正确位置」。这里关掉过渡直接写入，避免吃到 CSS 过渡。
-    this.paintProgress(this.lyricProgress, this.lyricRows[0], true);
+    this.paintProgress(this.currentProgress(), this.lyricRows[0], true);
     this.resetFill(this.lyricRows[1]);
 
     this.lyricRoll.classList.add("snap");
@@ -402,6 +460,7 @@ export class MediaCard {
   private resetLyrics(album: string): void {
     this.cancelLyricRoll();
     this.lyricLines = [];
+    this.lyricOffsetMs = 0;
     this.lyricIndex = -1;
     this.lyricRowText = ["", ""];
     this.activeRow = 0;
@@ -468,11 +527,6 @@ export class MediaCard {
     host.addEventListener("pointerleave", () => host.classList.remove("pressed"));
     host.addEventListener("pointercancel", () => host.classList.remove("pressed"));
   }
-}
-
-/** 空句（间奏）显示音符，避免歌词区空一大块。 */
-function displayText(line: LyricLine): string {
-  return line.text.length > 0 ? line.text : "♪";
 }
 
 /** 句内进度 → 高亮层的 clip-path：从左侧露出 progress 比例。 */

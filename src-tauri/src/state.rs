@@ -9,6 +9,7 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use crate::dsh::DshService;
 use crate::interop::Hwnd;
+use crate::lyrics::LyricsService;
 use crate::media::MediaService;
 use crate::metrics::IslandMetrics;
 use crate::placement::{self, Anchor, ShapeRect, WorkArea};
@@ -99,6 +100,8 @@ pub struct Shared {
     pub settings: SettingsService,
     pub media: MediaService,
     pub dsh: DshService,
+    /// 歌词服务（偏移微调命令直接用它）。
+    pub lyrics: LyricsService,
     /// GitHub Releases 静默更新检测。
     pub update: UpdateService,
     pub runtime: Mutex<Runtime>,
@@ -109,11 +112,17 @@ pub struct Shared {
 pub type SharedState = Arc<Shared>;
 
 impl Shared {
-    pub fn new(settings: SettingsService, media: MediaService, dsh: DshService) -> Self {
+    pub fn new(
+        settings: SettingsService,
+        media: MediaService,
+        dsh: DshService,
+        lyrics: LyricsService,
+    ) -> Self {
         Self {
             settings,
             media,
             dsh,
+            lyrics,
             update: UpdateService::new(),
             runtime: Mutex::new(Runtime::default()),
             hwnd: Mutex::new(0),

@@ -186,6 +186,7 @@ export class Slider {
   private readonly step: number;
   private current: number;
   private onChange: ((value: number) => void) | null = null;
+  private enabled = true;
 
   constructor(root: HTMLElement, min: number, max: number, step: number, value: number) {
     this.root = root;
@@ -230,15 +231,21 @@ export class Slider {
     this.onChange = handler;
   }
 
+  setEnabled(enabled: boolean): void {
+    this.enabled = enabled;
+    this.root.classList.toggle("disabled", !enabled);
+    this.root.setAttribute("aria-disabled", enabled ? "false" : "true");
+  }
+
   private onPointerDown = (event: PointerEvent): void => {
-    if (event.button !== 0) return;
+    if (!this.enabled || event.button !== 0) return;
     this.root.setPointerCapture(event.pointerId);
     this.root.classList.add("dragging");
     this.applyFromClientX(event.clientX, true);
   };
 
   private onPointerMove = (event: PointerEvent): void => {
-    if (!this.root.classList.contains("dragging")) return;
+    if (!this.enabled || !this.root.classList.contains("dragging")) return;
     this.applyFromClientX(event.clientX, true);
   };
 

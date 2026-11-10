@@ -51,6 +51,8 @@ export interface IslandSettings {
   IdleCollapseSeconds: number;
   /** 是否接入 DeepSeek Harness 状态（默认开启）。 */
   DshEnabled: boolean;
+  /** 歌词是否按逐字 / 逐词推进高亮（关闭后退回整句线性高亮）。 */
+  LyricsWordHighlight: boolean;
 }
 
 /** 胶囊态 / 展开态的尺寸几何（DIP）。 */
@@ -107,20 +109,66 @@ export interface PositionPayload {
   IsPlaying: boolean;
 }
 
-/** 某首歌的歌词检索结果（后端在线检索后推送；无歌词时 Lrc / LrcHex 均为 null）。 */
+/** 歌词来源（`src-tauri/src/lyrics/model.rs` 的 `LyricsProvider`）。 */
+export type LyricsProvider = "qq" | "netease" | "lrclib" | "local";
+
+/** 时间轴精度：`word` 表示有真实逐字 / 逐词时间。 */
+export type LyricsTiming = "none" | "line" | "word";
+
+/** 句内的一段文字及其时间（逐字高亮用）。 */
+export interface LyricSyllable {
+  Text: string;
+  StartMs: number;
+  EndMs: number;
+  /** 时间由行级时间按文字宽度合成（普通 LRC 也有的「伪逐字」）。 */
+  Synthetic: boolean;
+}
+
+/** 一句歌词。 */
+export interface LyricLine {
+  StartMs: number;
+  EndMs: number;
+  /** 正文；空串表示间奏（界面显示音符）。 */
+  Text: string;
+  /** 逐字时间轴；空数组表示只有行级时间。 */
+  Syllables: LyricSyllable[];
+  /** 是否间奏 / 纯音乐占位。 */
+  Interlude: boolean;
+}
+
+/**
+ * 某首歌的歌词（后端解析完成后推送）。
+ *
+ * 与旧契约的区别：不再传原始 LRC 文本，解析在前端之外完成，翻译 / 逐字 / 偏移
+ * 都是一等字段。
+ */
 export interface LyricsSnapshot {
   Title: string;
   Artist: string;
   AlbumTitle: string;
-  /** 原始 LRC 文本（带时间轴）；无歌词时为 null。 */
-  Lrc: string | null;
-  /**
-   * 本地歌词文件的原始字节（小写十六进制）。
-   * 本地文件编码混杂（UTF-8 / UTF-16 / GBK），由前端 `TextDecoder` 解码。
-   */
-  LrcHex: string | null;
-  /** 歌词来源（`qq` / `netease` / `local`），用于排查时间对不上的问题。 */
-  Origin: "qq" | "netease" | "local" | null;
+  /** 命中来源；无歌词时为 null。 */
+  Provider: LyricsProvider | null;
+  /** 时间轴行；空数组表示没有可用歌词。 */
+  Lines: LyricLine[];
+  Timing: LyricsTiming;
+  PureMusic: boolean;
+  /** 该曲目保存的偏移（毫秒，正值让歌词提前）。 */
+  OffsetMs: number;
+  DurationMs: number;
+  /** 命中的远端曲名 / 歌手（排查「为什么是这句」用）。 */
+  MatchedTitle: string;
+  MatchedArtist: string;
+  /** 是否来自本地磁盘缓存。 */
+  Cached: boolean;
+}
+
+/** 逐曲偏移状态（设置窗口的歌词偏移面板）。 */
+export interface LyricOffsetStatus {
+  Available: boolean;
+  Title: string;
+  Artist: string;
+  OffsetMs: number;
+  Provider: LyricsProvider | null;
 }
 
 /**

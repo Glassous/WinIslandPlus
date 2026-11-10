@@ -5,6 +5,7 @@ use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder
 
 use crate::dsh::DshSnapshot;
 use crate::log;
+use crate::lyrics::LyricOffsetStatus;
 use crate::media::MediaSnapshot;
 use crate::metrics::IslandMetrics;
 use crate::placement::ShapeRect;
@@ -140,6 +141,24 @@ pub fn media_seek(state: State<'_, SharedState>, position_ms: f64) -> bool {
 #[tauri::command]
 pub fn get_settings(state: State<'_, SharedState>) -> IslandSettings {
     state.settings.current()
+}
+
+// ---------------- 歌词偏移 ----------------
+
+#[tauri::command]
+pub fn lyric_offset_status(state: State<'_, SharedState>) -> LyricOffsetStatus {
+    state.lyrics.offset_status()
+}
+
+/// 直接设置当前曲目的歌词偏移（设置窗口的滑块）。
+#[tauri::command]
+pub fn lyric_offset_set(state: State<'_, SharedState>, offset_ms: f64) -> LyricOffsetStatus {
+    state.lyrics.set_offset(offset_ms)
+}
+
+#[tauri::command]
+pub fn lyric_offset_reset(state: State<'_, SharedState>) -> LyricOffsetStatus {
+    state.lyrics.reset_offset()
 }
 
 /// 光标探针：进度条拖动期间由前端轮询，避免依赖 WebView2 的 pointermove。

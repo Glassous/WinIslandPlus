@@ -64,9 +64,16 @@ pub struct IslandSettings {
     /// 是否接入 DeepSeek Harness 状态（旧配置缺字段时由 `default_dsh_enabled` 补 true）。
     #[serde(default = "default_dsh_enabled")]
     pub dsh_enabled: bool,
+    /// 歌词是否按逐字 / 逐词推进高亮（关闭后退回整句线性高亮）。
+    #[serde(default = "default_true")]
+    pub lyrics_word_highlight: bool,
 }
 
 fn default_dsh_enabled() -> bool {
+    true
+}
+
+fn default_true() -> bool {
     true
 }
 
@@ -91,6 +98,7 @@ impl Default for IslandSettings {
             idle_collapse: true,
             idle_collapse_seconds: 2.5,
             dsh_enabled: true,
+            lyrics_word_highlight: true,
         }
     }
 }
