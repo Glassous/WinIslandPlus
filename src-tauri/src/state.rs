@@ -200,7 +200,8 @@ impl Shared {
         let scale = snapshot.scale;
 
         // 卡片区（可见形状的基准区域）与窗口宽度分开算：
-        // 窗口右侧还留了一条透明预留区，供「胶囊歌词」样式向右伸展，不出窗口不被裁。
+        // 窗口比卡片更宽，多出来的透明预留区**左右各一半**，供「胶囊歌词」向两边对称伸展，
+        // 不出窗口就不会被裁；卡片本身在窗口内居中。
         let card_width = (snapshot.metrics.card_width * scale).round().max(1.0) as i32;
         let window_width = (snapshot.metrics.window_width() * scale).round().max(1.0) as i32;
         // 高度恒定：展开的卡片长在胶囊行的下一行，窗口本身不改尺寸
@@ -208,8 +209,12 @@ impl Shared {
             .round()
             .max(1.0) as i32;
 
-        // 以卡片（而不是整个窗口）居中：预留区只向右探，岛体的视觉位置与改动前完全一致
-        let mut x = (snapshot.anchor.center_x - card_width as f64 / 2.0).round() as i32;
+        // 单侧透明预留区的物理像素宽度
+        let side_slack = ((window_width - card_width).max(0) as f64 / 2.0).round() as i32;
+
+        // 以卡片（而不是整个窗口）居中：窗口整体左移一个预留区，卡片的屏幕位置不变
+        let mut x =
+            (snapshot.anchor.center_x - card_width as f64 / 2.0).round() as i32 - side_slack;
         let mut y = if snapshot.bottom_anchored {
             (snapshot.anchor.edge_y - window_height as f64).round() as i32
         } else {
@@ -217,8 +222,10 @@ impl Shared {
         };
 
         let work = snapshot.work;
-        // 只保证卡片在屏幕内；右侧预留区可以探出屏幕（那里没有可见内容）
-        x = x.clamp(work.left, (work.right() - card_width).max(work.left));
+        // 只保证卡片在屏幕内；两侧预留区可以探出屏幕（那里没有可见内容）
+        let min_x = work.left - side_slack;
+        let max_x = (work.right() - card_width).max(work.left) - side_slack;
+        x = x.clamp(min_x, max_x.max(min_x));
         y = y.clamp(work.top, (work.bottom() - window_height).max(work.top));
 
         let (frame_left, frame_top, frame_width, frame_height) = window::frame_thickness(hwnd);

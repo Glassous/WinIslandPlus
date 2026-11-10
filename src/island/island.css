@@ -333,8 +333,8 @@ body.island-body {
 }
 
 /*
- * 歌词：单行不换行。胶囊宽度由 JS 按这句歌词的自然宽度解算（只会向右生长），
- * 文字比胶囊宽的那一瞬间由 .actor 的 overflow: hidden 裁掉右侧——
+ * 歌词：单行不换行。胶囊宽度由 JS 按这句歌词的自然宽度解算（以中心为基准向两边生长），
+ * 文字比胶囊宽的那一瞬间由 .pill-lyric 的 overflow: hidden 从右侧裁掉——
  * 看起来就像文字随胶囊一起「展开」出来。
  */
 .pill-lyric {
@@ -347,7 +347,12 @@ body.island-body {
   overflow: hidden;
   font-family: "Segoe UI Variable Display", "Microsoft YaHei UI", sans-serif;
   font-size: 11px;
-  line-height: 1;
+  /*
+   * 行高必须大于字体自身的 ascent + descent（Segoe UI 约 1.33em），
+   * 否则 y / g / p / q / j 这些字的下半截会落在行盒之外、被 overflow: hidden 切掉。
+   * 这里给 1.5em（约 16.5px），仍远小于胶囊高度，垂直居中不受影响。
+   */
+  line-height: 1.5;
   color: #e6e6ec;
   white-space: nowrap;
 }

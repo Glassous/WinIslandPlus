@@ -30,10 +30,10 @@ pub struct IslandMetrics {
 /// 两行之间的这一条始终透明并参与形状命中判定（判定按两块实际形状分别计算）。
 pub const ROW_GAP: f64 = 8.0;
 
-/// 岛窗在胶囊行右侧额外预留的透明宽度（DIP）。
+/// 岛窗比卡片宽出的透明宽度合计（DIP），**左右各占一半**。
 ///
-/// 胶囊切到「歌词」样式时宽度随整句歌词向右生长，窗口必须比卡片更宽，
-/// 否则歌词会被窗口边缘裁掉。这块区域完全透明、不参与形状命中（照常点击穿透），
+/// 胶囊切到「歌词」样式时以中心为基准向两边对称生长，窗口必须比卡片更宽，
+/// 否则歌词会被窗口边缘裁掉。这两条区域完全透明、不参与形状命中（照常点击穿透），
 /// 只有真的出现长歌词时才会有内容落进去，因此不影响平时的手感与观感。
 pub const PILL_LYRIC_SLACK: f64 = 260.0;
 
@@ -98,7 +98,7 @@ impl IslandMetrics {
         self.pill_height + ROW_GAP + self.card_height
     }
 
-    /// 岛窗宽度：卡片宽 + 右侧歌词预留区（见 [`PILL_LYRIC_SLACK`]）。
+    /// 岛窗宽度：卡片宽 + 两侧歌词预留区（见 [`PILL_LYRIC_SLACK`]，卡片在窗口内居中）。
     pub fn window_width(&self) -> f64 {
         self.card_width + PILL_LYRIC_SLACK
     }

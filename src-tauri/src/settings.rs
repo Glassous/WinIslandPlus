@@ -31,7 +31,7 @@ pub enum PillRightStyle {
     Spectrum,
     /// 播放进度圈。
     ProgressRing,
-    /// 当前一句歌词（胶囊宽度按文字长度向右伸展）。
+    /// 当前一句歌词（胶囊宽度按文字长度向两边对称伸展）。
     Lyrics,
 }
 

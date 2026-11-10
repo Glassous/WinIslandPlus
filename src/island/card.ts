@@ -77,6 +77,8 @@ export class MediaCard {
   private lyricRowText: [string, string] = ["", ""];
   /** 正在显示当前句的那一行（滚动过程中会临时切到下一行）。 */
   private activeRow = 0;
+  /** 滚动换位是否还在进行：期间又来新句就直接归位，不在半途重新起滚。 */
+  private rollInProgress = false;
   private lyricProgress = 0;
   private lyricRollTimer = 0;
   private lyricRollEnd: ((event: TransitionEvent) => void) | null = null;
@@ -345,7 +347,11 @@ export class MediaCard {
    * 否则（跳转、切歌、首帧）直接归位，避免闪过一句错词。
    */
   private showLine(current: string, next: string, animate: boolean): void {
+    // 上一次滚动还没走完就来了新句（歌词很密 / 用户连续跳转）：直接归位，
+    // 不要在半途改目标——那样会从当前位移重新起滚，看起来是跳了一下。
+    const wasRolling = this.rollInProgress;
     this.cancelLyricRoll();
+    this.rollInProgress = false;
     this.lyric.hidden = false;
     this.lyric.classList.remove("fallback");
 
@@ -353,6 +359,7 @@ export class MediaCard {
 
     const canRoll =
       animate &&
+      !wasRolling &&
       !this.reduceMotion &&
       this.lyricRowText[1] === current &&
       this.lyricRowText[0] !== current;
@@ -362,10 +369,12 @@ export class MediaCard {
       return;
     }
 
-    // 预置在下的那一行成为新的当前句：滚动途中先把它点亮，旧句随之变暗
-    this.lyricRows[0].line.classList.remove("is-current");
+    // 预置在下的那一行成为新的当前句：滚动途中就把它点亮。
+    // 旧句保持亮色直到滑出视口——如果这时把它压暗，正在唱的这一句会在
+    // 还没离开画面时先灰掉，看起来也是一次「闪」。
     this.lyricRows[1].line.classList.add("is-current");
     this.activeRow = 1;
+    this.rollInProgress = true;
 
     this.lyricRoll.style.transform = `translateY(${-this.rowHeight()}px)`;
 
@@ -396,24 +405,56 @@ export class MediaCard {
   private snap(current: string, next: string): void {
     if (this.lyricRows.length < LYRIC_ROWS) return;
 
-    this.lyricRowText = [current, next];
-
-    this.setText(this.lyricRows[0], current);
-    this.setText(this.lyricRows[1], next);
-    this.lyricRows[0].line.classList.add("is-current");
-    this.lyricRows[1].line.classList.remove("is-current");
-    this.activeRow = 0;
-
-    // 文本换人时必须同步重置高亮层：否则新句会继承上一句的 clip-path（往往已经接近满格），
-    // 表现为「先整句点亮，再退回正确位置」。这里关掉过渡直接写入，避免吃到 CSS 过渡。
-    this.paintProgress(this.currentProgress(), this.lyricRows[0], true);
-    this.resetFill(this.lyricRows[1]);
+    this.rollInProgress = false;
+    this.writeRows(current, next, this.currentProgress());
 
     this.lyricRoll.classList.add("snap");
     this.lyricRoll.style.transform = "translateY(0)";
     // 强制回流，让「归位」不参与 transform 过渡
     void this.lyricRoll.offsetWidth;
     this.lyricRoll.classList.remove("snap");
+  }
+
+  /**
+   * 一次性把两行的文本、亮暗、高亮层写到位，并保证这一批写入**都不吃 CSS 过渡**。
+   *
+   * 换句归位必须走这里：只要有一项留着过渡，它就会从上一句的残留值补间过来——
+   * - 颜色（`.lyric-line` 有 300ms color 过渡）：新句先暗一下再亮，旧句先亮一下再暗；
+   * - 高亮（`.lyric-fill` 有 120ms clip-path 过渡）：新句先整句点亮再缩回。
+   * 两者单独看都是「闪一下」。
+   */
+  private writeRows(current: string, next: string, progress: number): void {
+    const rows = this.lyricRows;
+    if (rows.length < LYRIC_ROWS) return;
+
+    const first = rows[0];
+    const second = rows[1];
+
+    this.lyricRowText = [current, next];
+    this.activeRow = 0;
+    this.lyricProgress = clamp01(progress);
+
+    this.setText(first, current);
+    this.setText(second, next);
+
+    first.line.style.transition = "none";
+    second.line.style.transition = "none";
+    first.fill.style.transition = "none";
+    second.fill.style.transition = "none";
+
+    first.line.classList.add("is-current");
+    second.line.classList.remove("is-current");
+    first.fill.style.clipPath = clipFor(this.lyricProgress);
+    second.fill.style.clipPath = clipFor(0);
+
+    // 单次强制回流把上面这批写入定为新起点，然后恢复过渡：
+    // 下一句开始推进时 clip-path 才会重新走 120ms 的平滑插值。
+    void first.line.offsetWidth;
+
+    first.line.style.removeProperty("transition");
+    second.line.style.removeProperty("transition");
+    first.fill.style.removeProperty("transition");
+    second.fill.style.removeProperty("transition");
   }
 
   private setText(row: LyricRow, text: string): void {
@@ -424,41 +465,22 @@ export class MediaCard {
   /**
    * 句内进度：只用 clip-path 从左侧露出「已唱」高亮层。
    *
-   * `immediate` 为 true 时先关掉过渡再写入——换句 / 跳转时用，
-   * 否则新的 clip-path 会从上一句残留的值补间过来（看起来像「先点亮再退回」）。
+   * 这里保留 CSS 的 120ms 过渡，逐帧推进才平滑；换句 / 跳转的「瞬时写入」由
+   * [`writeRows`] 统一处理，不会从上一句的残留值补间过来。
    */
   private paintProgress(
     progress: number,
     row: LyricRow | undefined = this.lyricRows[this.activeRow],
-    immediate = false,
   ): void {
     this.lyricProgress = clamp01(progress);
     if (!row) return;
-
-    const clip = clipFor(this.lyricProgress);
-    if (!immediate) {
-      row.fill.style.clipPath = clip;
-      return;
-    }
-
-    row.fill.style.transition = "none";
-    row.fill.style.clipPath = clip;
-    // 强制回流：让这次写入成为新的过渡起点，而不是被 CSS 过渡补间
-    void row.fill.offsetWidth;
-    row.fill.style.removeProperty("transition");
-  }
-
-  /** 把一行的高亮层直接收成「一点没唱」（不走过渡，也不影响当前句的进度值）。 */
-  private resetFill(row: LyricRow): void {
-    row.fill.style.transition = "none";
-    row.fill.style.clipPath = clipFor(0);
-    void row.fill.offsetWidth;
-    row.fill.style.removeProperty("transition");
+    row.fill.style.clipPath = clipFor(this.lyricProgress);
   }
 
   /** 清空歌词；有专辑名时以弱化样式占位，否则整行隐藏。 */
   private resetLyrics(album: string): void {
     this.cancelLyricRoll();
+    this.rollInProgress = false;
     this.lyricLines = [];
     this.lyricOffsetMs = 0;
     this.lyricIndex = -1;
@@ -475,12 +497,7 @@ export class MediaCard {
 
     if (this.lyricRows.length < LYRIC_ROWS) return;
 
-    this.setText(this.lyricRows[0], fallback);
-    this.setText(this.lyricRows[1], "");
-    this.lyricRows[0].line.classList.add("is-current");
-    this.lyricRows[1].line.classList.remove("is-current");
-    this.resetFill(this.lyricRows[0]);
-    this.resetFill(this.lyricRows[1]);
+    this.writeRows(fallback, "", 0);
 
     this.lyricRoll.classList.add("snap");
     this.lyricRoll.style.transform = "translateY(0)";

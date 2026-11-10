@@ -21,10 +21,23 @@ export const PILL_GAP = 8;
 /** 胶囊行与卡片行之间的间距。 */
 export const ROW_GAP = 8;
 /**
- * 岛窗在胶囊行右侧额外预留的透明宽度（与 `src-tauri/src/metrics.rs` 的
- * `PILL_LYRIC_SLACK` 逐值一致）：歌词样式靠它向右伸展而不被窗口边缘裁掉。
+ * 岛窗比卡片额外预留的透明宽度合计（与 `src-tauri/src/metrics.rs` 的
+ * `PILL_LYRIC_SLACK` 逐值一致）：歌词样式靠它向两边伸展而不被窗口边缘裁掉。
+ *
+ * 这段宽度**左右各占一半**（卡片在窗口内居中），歌词换句时中心不动、两边同时长。
  */
 export const PILL_LYRIC_SLACK = 260;
+
+/** 卡片左右各留出的透明宽度（DIP）。 */
+export const PILL_SIDE_SLACK = PILL_LYRIC_SLACK / 2;
+
+/**
+ * 卡片区在岛窗内的横向起点（DIP）。
+ *
+ * 岛窗坐标原点是**窗口**左上角，而所有岛面（胶囊 / 卡片 / dsh）都按卡片区排布，
+ * 因此横向位置统一要加上这个偏移。
+ */
+export const CONTENT_ORIGIN_X = PILL_SIDE_SLACK;
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
@@ -45,15 +58,14 @@ export function dshPillWidth(dshInnerWidth: number): number {
 }
 
 /**
- * 歌词模式下胶囊的最大宽度：左沿与标准胶囊完全一致（同样居中），
- * 右沿最多伸到窗口右端（卡片宽度 + 右侧预留区）。
+ * 歌词模式下胶囊的最大宽度：中心与卡片中心重合，左右同时生长，
+ * 最多铺满整条岛窗（卡片宽度 + 两侧预留区）。
  *
  * 这个上限只是「窗口到底了」的物理边界，不是人为截断——正常长度的一句歌词
  * 远小于它，所以不会再出现动不动就被裁掉的情况。
  */
 export function pillLyricMaxWidth(cardWidth: number, pillWidth: number): number {
-  const left = (cardWidth - pillWidth) / 2;
-  return Math.max(pillWidth, cardWidth + PILL_LYRIC_SLACK - left);
+  return Math.max(pillWidth, cardWidth + PILL_LYRIC_SLACK);
 }
 
 /** 胶囊行与卡片行在窗口内的纵向起点（DIP，贴底时整行镜像）。 */

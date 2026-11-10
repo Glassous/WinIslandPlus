@@ -1,5 +1,6 @@
 import { api, events, on } from "../common/ipc";
 import {
+  CONTENT_ORIGIN_X,
   DSH_ONLY_CARD_HEIGHT,
   PILL_GAP,
   dshPillWidth,
@@ -96,7 +97,7 @@ const mediaCard = new MediaCard(document.getElementById("mediaCard")!, {
   },
   // 卡片与胶囊共用同一条歌词时间轴：换句时把新的一句交给胶囊
   onLyricLine: (text) => {
-    // 胶囊宽度跟着这句歌词走，且只向右生长（左沿固定），所以换句只需要重新解算一次几何
+    // 胶囊宽度跟着这句歌词走（以中心为基准向两边生长），所以换句只需要重新解算一次几何
     if (!mediaPill.setLyric(text)) return;
     relayout(true, LYRIC_WIDTH_MS, "out");
   },
@@ -133,18 +134,17 @@ function hasDshContent(): boolean {
 /**
  * 媒体胶囊的几何（歌词模式下的伸缩都收敛在这里）。
  *
- * 三种样式的胶囊位置完全一致：x 恒为标准胶囊居中时的左沿，所以封面（以及
- * 胶囊里的一切）在切换样式、换句时都不会左右移动。
- * 歌词样式只改宽度：按这句歌词解算，宽度走补间**只向右生长**，
- * 右沿最多伸到胶囊行右端（胶囊行就是卡片宽度），超出的部分由胶囊裁掉。
+ * 三种样式的胶囊都以**卡片中心**为基准居中，所以切换样式时不会左右跳。
+ * 歌词样式换句时中心不动、左右两边同时生长（对称展开）：
+ * 短句不缩到比标准胶囊更窄，长句最多铺满整条岛窗（卡片 + 两侧透明预留区）。
  */
 function mediaPillGeometry(m: IslandMetrics, pillY: number): ActorGeometry {
-  // 左沿固定：与频谱 / 进度圈模式下的标准胶囊同一位置
-  const left = (m.CardWidth - m.PillWidth) / 2;
+  const center = CONTENT_ORIGIN_X + m.CardWidth / 2;
+  const baseLeft = center - m.PillWidth / 2;
 
   if (rightStyle !== "Lyrics") {
     return {
-      x: left,
+      x: baseLeft,
       y: pillY,
       width: m.PillWidth,
       height: m.PillHeight,
@@ -159,7 +159,8 @@ function mediaPillGeometry(m: IslandMetrics, pillY: number): ActorGeometry {
   );
 
   return {
-    x: left,
+    // 中心固定：宽度每变 2px，左右各动 1px
+    x: center - width / 2,
     y: pillY,
     width,
     height: m.PillHeight,
@@ -176,7 +177,7 @@ function mediaPillGeometry(m: IslandMetrics, pillY: number): ActorGeometry {
  * - 两个都缩着：dsh 胶囊在左、媒体正圆在右，整组居中；
  * - 展开：被展开者变成卡片长在卡片行，另一个留在胶囊行并居中；
  *   此时胶囊行只剩一个岛，媒体回到普通胶囊形态（封面在左、右侧元素在右）。
- * - 歌词样式：胶囊左沿固定、宽度按整句歌词**只向右**生长（见 `mediaPillGeometry`）。
+ * - 歌词样式：胶囊中心固定、宽度按整句歌词**向两边对称**生长（见 `mediaPillGeometry`）。
  */
 function computeLayout(): LayoutTarget {
   const m = metrics;
@@ -191,7 +192,7 @@ function computeLayout(): LayoutTarget {
   // 缺省：两个岛都以胶囊形态居中（只有一个时即为「保持现状」）
   const mediaPill = mediaPillGeometry(m, rows.pillY);
   const dshPillTarget: ActorGeometry = {
-    x: (cardW - dshW) / 2,
+    x: CONTENT_ORIGIN_X + (cardW - dshW) / 2,
     y: rows.pillY,
     width: dshW,
     height: pillH,
@@ -199,7 +200,7 @@ function computeLayout(): LayoutTarget {
     morph: 0,
   };
   const mediaCircleTarget: ActorGeometry = {
-    x: (cardW - circle) / 2,
+    x: CONTENT_ORIGIN_X + (cardW - circle) / 2,
     y: rows.pillY,
     width: circle,
     height: circle,
@@ -213,14 +214,14 @@ function computeLayout(): LayoutTarget {
   // 两个岛并存且都没展开：dsh 在左、媒体正圆在右
   if (hasMedia && hasDsh && expanded === null) {
     const groupW = dshW + PILL_GAP + circle;
-    const startX = (cardW - groupW) / 2;
+    const startX = CONTENT_ORIGIN_X + (cardW - groupW) / 2;
     dshTarget = { ...dshPillTarget, x: startX };
     mediaTarget = { ...mediaCircleTarget, x: startX + dshW + PILL_GAP };
   }
 
   if (expanded === "media" && hasMedia) {
     mediaTarget = {
-      x: 0,
+      x: CONTENT_ORIGIN_X,
       y: rows.cardY,
       width: cardW,
       height: m.CardHeight,
@@ -229,7 +230,7 @@ function computeLayout(): LayoutTarget {
     };
   } else if (expanded === "dsh" && hasDsh) {
     dshTarget = {
-      x: 0,
+      x: CONTENT_ORIGIN_X,
       // 贴底时卡片行在上方，dsh 卡靠行的下沿（紧挨胶囊行）
       y: rows.cardY + (bottomAnchored ? m.CardHeight - DSH_ONLY_CARD_HEIGHT : 0),
       width: cardW,
@@ -304,7 +305,7 @@ function toShapeRect(geometry: ActorGeometry): ShapeRect {
 function pillRowShape(): ShapeRect {
   const rows = rowOffsets(metrics, bottomAnchored);
   return toShapeRect({
-    x: 0,
+    x: CONTENT_ORIGIN_X,
     y: rows.pillY,
     width: metrics.CardWidth,
     height: metrics.PillHeight,
