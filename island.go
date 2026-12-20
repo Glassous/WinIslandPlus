@@ -84,6 +84,26 @@ func (a *app) input(box ui.Element) {
 		a.hoverSeek = false
 		a.pressBtn = 0
 	}
+
+	// Hit-test interactive buttons inside the expanded AI card.
+	var hitAction *agentActionHit
+	if over && a.openSource != "" {
+		for i := range a.agentHits {
+			if a.agentHits[i].rect.Contains(px, py) {
+				hitAction = &a.agentHits[i]
+				break
+			}
+		}
+	}
+	if hitAction != nil {
+		if hitAction.kind == "select_session" || hitAction.kind == "allow" || hitAction.kind == "deny" || hitAction.kind == "fallback" {
+			a.hoverHit = hitAction.kind + "|" + hitAction.id
+		} else {
+			a.hoverHit = hitAction.kind + "|" + hitAction.source
+		}
+	} else {
+		a.hoverHit = ""
+	}
 	// Block right-click inside any island; never open settings on right-click.
 	if right && (inside || onAgent) {
 		return
@@ -99,7 +119,14 @@ func (a *app) input(box ui.Element) {
 	if a.dragIsland(pressed, inside || onAgent) {
 		return
 	}
+	if clicked && hitAction != nil {
+		a.handleAgentAction(*hitAction)
+		return
+	}
 	if clicked && onAgent {
+		if a.alerts != nil {
+			a.alerts.clearAutoOpen()
+		}
 		if a.openSource == hitAgent {
 			a.setExpanded(false, "")
 		} else {
@@ -133,6 +160,91 @@ func (a *app) input(box ui.Element) {
 	a.setExpanded(!a.expanded, "")
 }
 
+func (a *app) findSource(src string) *harness {
+	for _, s := range a.sources {
+		if s != nil && s.Source == src {
+			return s
+		}
+	}
+	return nil
+}
+
+func (a *app) showAgentToast(msg string) {
+	a.toastMsg = msg
+	a.toastUntil = time.Now().Add(2 * time.Second)
+	a.win.Invalidate()
+}
+
+func (a *app) handleAgentAction(hit agentActionHit) {
+	h := a.findSource(hit.source)
+	switch hit.kind {
+	case "focus":
+		if focusOrLaunchAgent(h, a.cfg.PreferDeepLink) {
+			a.showAgentToast("已切换窗口")
+		} else {
+			a.showAgentToast("未找到窗口")
+		}
+	case "folder":
+		if h != nil && openAgentFolder(h.Cwd) {
+			a.showAgentToast("已打开目录")
+		}
+	case "copy":
+		if h != nil {
+			copyAgentText(formatAgentSummary(h))
+			a.copiedUntil = time.Now().Add(1500 * time.Millisecond)
+			a.win.Invalidate()
+		}
+	case "refresh":
+		a.requestQuotaRefresh(hit.source)
+		a.showAgentToast("正在刷新额度")
+	case "prompt":
+		a.openQuickPrompt(h)
+	case "sessions":
+		if a.sessionsMenuOpen == hit.source {
+			a.sessionsMenuOpen = ""
+		} else {
+			a.sessionsMenuOpen = hit.source
+		}
+		a.win.Invalidate()
+	case "select_session":
+		a.prefMu.Lock()
+		if a.preferredSessions == nil {
+			a.preferredSessions = make(map[string]string)
+		}
+		a.preferredSessions[hit.source] = hit.id
+		a.prefMu.Unlock()
+		a.sessionsMenuOpen = ""
+		a.pingMonitor()
+		a.showAgentToast("已切换会话")
+	case "dismiss":
+		if a.alerts != nil {
+			a.alerts.dismiss(h)
+		}
+		a.setExpanded(false, "")
+	case "allow", "deny", "fallback":
+		if a.bridge != nil && a.bridge.resolve(hit.id, hit.kind) {
+			if a.stats != nil {
+				a.stats.recordApproval(hit.source)
+			}
+			switch hit.kind {
+			case "allow":
+				a.showAgentToast("已允许")
+			case "deny":
+				a.showAgentToast("已拒绝")
+			default:
+				a.showAgentToast("已交回原窗口")
+				_ = focusOrLaunchAgent(h, a.cfg.PreferDeepLink)
+			}
+			if a.alerts != nil {
+				a.alerts.clearAutoOpen()
+			}
+			if hit.kind != "fallback" {
+				a.setExpanded(false, "")
+			}
+		}
+	}
+}
+
 func (a *app) island(c *ui.Context) {
 	c.Root().Background(ui.Transparent)
 	box := ui.Box(c).Fill()
@@ -144,7 +256,8 @@ func (a *app) island(c *ui.Context) {
 	pal, fadeT, fading := a.samplePalette(now)
 
 	// Prompt idle auto-collapse even when paused or when no media events arrive.
-	if a.cfg.IdleCollapse && (a.expanded || a.openSource != "") && !a.lastAction.IsZero() && !a.seeking && a.drag == nil {
+	hasPending := a.bridge != nil && a.openSource != "" && a.bridge.pendingFor(a.openSource) != nil
+	if a.cfg.IdleCollapse && (a.expanded || a.openSource != "") && !a.lastAction.IsZero() && !a.seeking && a.drag == nil && !hasPending {
 		if time.Since(a.lastAction).Seconds() > a.cfg.IdleSeconds {
 			a.setExpanded(false, "")
 		} else {
@@ -243,8 +356,17 @@ func (a *app) island(c *ui.Context) {
 	glowActive := pal.hasMedia && pal.artMix > 0.005
 	a.advanceGlow(now, playing, a.expanded, glowActive)
 
+	anyAgentPulse := hasPending || now.Before(a.toastUntil) || now.Before(a.copiedUntil)
+	if !anyAgentPulse {
+		for _, s := range sources {
+			if s != nil && (s.Stage == "waiting" || s.Stage == "error" || s.Stage == "retrying") {
+				anyAgentPulse = true
+				break
+			}
+		}
+	}
 	animGlow := a.expanded && glowActive && (playing || (playAnim > 0.01 && playAnim < 0.99))
-	if (playing && (a.expanded || cfg.Style == styles[0])) || fading || animGlow ||
+	if (playing && (a.expanded || cfg.Style == styles[0])) || fading || animGlow || anyAgentPulse ||
 		time.Since(a.prevClick) < 260*time.Millisecond || time.Since(a.nextClick) < 260*time.Millisecond {
 		c.After(time.Second / 60)
 	}
@@ -276,9 +398,13 @@ func (a *app) island(c *ui.Context) {
 	energy := clamp32(playAnim, 0, 1)
 
 	box.Draw(func(p *ui.Painter, _ ui.Rect) {
+		var allHits []agentActionHit
 		for i, s := range sources {
-			a.drawAgent(p, s, agentRects[i], agentRads[i], agentMorphs[i], cfg.AgentMode)
+			if h := a.drawAgent(p, s, agentRects[i], agentRads[i], agentMorphs[i], cfg.AgentMode); len(h) > 0 {
+				allHits = append(allHits, h...)
+			}
 		}
+		a.agentHits = allHits
 		if mediaRect.W <= 1 || mediaRect.H <= 1 {
 			return
 		}

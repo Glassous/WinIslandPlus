@@ -10,6 +10,7 @@ import (
 	"log"
 	"math"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -21,22 +22,36 @@ import (
 var icon []byte
 
 const width = 880
-const height = 234
+const height = 368
 
 type app struct {
-	dsh          *harness
-	sources      []*harness
-	openSource   string
-	agentIcons   map[string]*ui.Bitmap
-	agentRects   []ui.Rect
-	agentRegions []mygo.Rectangle
-	agentRadii   []float32
-	stopHarness  context.CancelFunc
-	stopOutside  context.CancelFunc
-	dshOpen      bool
-	regionRadius float32
-	draft        *draft
-	drag         *dragState
+	dsh               *harness
+	sources           []*harness
+	openSource        string
+	agentIcons        map[string]*ui.Bitmap
+	agentRects        []ui.Rect
+	agentRegions      []mygo.Rectangle
+	agentRadii        []float32
+	agentHits         []agentActionHit
+	hoverHit          string
+	sessionsMenuOpen  string
+	prefMu            sync.Mutex
+	preferredSessions map[string]string
+	bridge            *hookBridge
+	alerts            *alertEngine
+	stats             *statsTracker
+	quotaRefresh      chan string
+	wakeMonitor       chan struct{}
+	promptWin         *mygo.Window
+	copiedUntil       time.Time
+	toastMsg          string
+	toastUntil        time.Time
+	stopHarness       context.CancelFunc
+	stopOutside       context.CancelFunc
+	dshOpen           bool
+	regionRadius      float32
+	draft             *draft
+	drag              *dragState
 
 	win, settings             *mygo.Window
 	cfg                       config
@@ -112,7 +127,8 @@ func (a *app) setExpanded(mediaOpen bool, openSource string) {
 	if mediaOpen {
 		openSource = ""
 	}
-	wasOpen := a.expanded || a.openSource != ""
+	prevSource := a.openSource
+	wasOpen := a.expanded || prevSource != ""
 	nowOpen := mediaOpen || openSource != ""
 	a.expanded = mediaOpen
 	a.openSource = openSource
@@ -123,9 +139,14 @@ func (a *app) setExpanded(mediaOpen bool, openSource string) {
 	} else if !nowOpen && wasOpen {
 		a.hoverBtn = 0
 		a.pressBtn = 0
+		a.hoverHit = ""
+		a.sessionsMenuOpen = ""
 		a.stopOutsideWatch()
 	} else if nowOpen {
 		a.lastAction = time.Now()
+		if openSource == "" || openSource != prevSource {
+			a.sessionsMenuOpen = ""
+		}
 	}
 	if a.win != nil {
 		a.win.Invalidate()
@@ -296,19 +317,92 @@ func (a *app) tray() error {
 		return &mygo.MenuItem{Label: label, Click: func(_ *mygo.MenuItem, _ *mygo.Window) { fn() }}
 	}
 	tray, e := mygo.NewTray(mygo.TrayOptions{ID: appName, Icon: icon, ToolTip: "WinIslandPlus · MyGo", Menu: mygo.NewMenu([]*mygo.MenuItem{
-		item("打开设置", a.openSettings), item("刷新歌词", func() { a.lookup(true) }), item("退出 WinIslandPlus", func() { mygo.App.Quit() }),
+		item("打开设置", a.openSettings),
+		item("刷新歌词", func() { a.lookup(true) }),
+		item("刷新 AI 额度", func() {
+			for _, src := range []string{sourceCodex, sourceAntigravity, sourceClaude, sourceGrok} {
+				a.requestQuotaRefresh(src)
+			}
+		}),
+		item("退出 WinIslandPlus", func() {
+			if a.bridge != nil {
+				a.bridge.stop()
+			}
+			mygo.App.Quit()
+		}),
 	})})
 	if e == nil {
 		tray.OnClick(a.openSettings)
 	}
 	return e
 }
+func (a *app) requestQuotaRefresh(source string) {
+	if a.quotaRefresh != nil {
+		select {
+		case a.quotaRefresh <- source:
+		default:
+		}
+	}
+	a.pingMonitor()
+}
+
+func (a *app) pingMonitor() {
+	if a.wakeMonitor != nil {
+		select {
+		case a.wakeMonitor <- struct{}{}:
+		default:
+		}
+	}
+}
+
 func main() {
 	check := flag.Bool("check", false, "check Windows native UI and SMTC without playback commands")
 	auto := flag.Bool("autostart", false, "launched by Windows")
 	prefs := flag.Bool("settings", false, "show preferences")
+	hookRelay := flag.Bool("hook-relay", false, "internal hook relay helper")
+	hookSource := flag.String("source", "", "hook source id")
+	hookEvent := flag.String("event", "", "hook event name")
 	flag.Parse()
-	a := &app{actions: make(chan command, 4)}
+	if *hookRelay {
+		os.Exit(runHookRelay(*hookSource, *hookEvent))
+	}
+	a := &app{
+		actions:           make(chan command, 4),
+		quotaRefresh:      make(chan string, 8),
+		wakeMonitor:       make(chan struct{}, 2),
+		preferredSessions: make(map[string]string),
+		alerts:            newAlertEngine(),
+		stats:             newStatsTracker(),
+	}
+	a.bridge = newHookBridge(
+		func() time.Duration {
+			sec := a.cfg.ApprovalTimeoutSeconds
+			if sec <= 0 {
+				sec = 60
+			}
+			return time.Duration(sec) * time.Second
+		},
+		func(ev *pendingApproval, source string) {
+			a.pingMonitor()
+			if ev != nil && a.win != nil {
+				a.win.Update(func() {
+					a.setExpanded(false, source)
+					if a.cfg.NotifyToast || a.cfg.NotifySound {
+						fireSystemAlert(&alertAction{
+							source: source,
+							title:  "需要确认权限",
+							body:   ev.Summary,
+							kind:   "waiting",
+						}, a.cfg, func() {
+							a.win.Update(func() { a.setExpanded(false, source) })
+						})
+					}
+					a.win.Invalidate()
+				})
+			}
+		},
+	)
+	defer a.bridge.stop()
 	var event windows.Handle
 	if !*check {
 		name, _ := windows.UTF16PtrFromString(`Local\WinIslandPlus-Native-Show`)
@@ -363,6 +457,9 @@ func main() {
 		if e := a.tray(); e != nil {
 			a.loadErr = e
 			a.openSettings()
+		}
+		if a.cfg.HookBridgeEnabled && a.bridge != nil {
+			_ = a.bridge.start()
 		}
 		a.monitorHarness()
 		if *prefs {

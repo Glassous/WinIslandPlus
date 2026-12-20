@@ -209,10 +209,19 @@ type quotaResult struct {
 // The monitor owns the poller. A worker can only publish into its own
 // buffered channel, so a response from a previous login can be discarded.
 type quotaPoller struct {
-	cached   quotaSnapshot
-	next     time.Time
-	modified time.Time
-	pending  <-chan quotaResult
+	cached       quotaSnapshot
+	next         time.Time
+	backoffUntil time.Time
+	modified     time.Time
+	pending      <-chan quotaResult
+}
+
+func (p *quotaPoller) forceNext(now time.Time) bool {
+	if !p.backoffUntil.IsZero() && now.Before(p.backoffUntil) {
+		return false
+	}
+	p.next = time.Time{}
+	return true
 }
 
 func (p *quotaPoller) refresh(ctx context.Context, now time.Time, path string, interval time.Duration, fetch quotaFetch) quotaSnapshot {
@@ -261,12 +270,15 @@ func (p *quotaPoller) accept(r quotaResult, now time.Time, interval time.Duratio
 	if !r.ok {
 		switch r.status {
 		case http.StatusTooManyRequests:
-			p.next = now.Add(max(5*time.Minute, 2*interval))
+			backoff := max(5*time.Minute, 2*interval)
+			p.next = now.Add(backoff)
+			p.backoffUntil = p.next
 		case http.StatusUnauthorized, http.StatusForbidden, http.StatusOK:
 			p.cached = quotaSnapshot{}
 		}
 		return
 	}
+	p.backoffUntil = time.Time{}
 	p.cached = r.snapshot
 	if q := p.cached.period; q != nil {
 		if t := time.Unix(q.reset, 0); t.After(now) && t.Before(p.next) {

@@ -11,6 +11,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unsafe"
@@ -20,7 +22,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-//go:embed assets/icons/grok-build.png assets/icons/workbuddy.png assets/icons/trae.png assets/icons/qoder.png
+//go:embed assets/icons/grok-build.png assets/icons/workbuddy.png assets/icons/codebuddy.png assets/icons/trae.png assets/icons/qoder.png assets/icons/opencode.png assets/icons/zcode.png
 var desktopIcons embed.FS
 
 //go:embed assets/icons/dsh.png
@@ -63,6 +65,19 @@ func (a *app) agentIcon(source string) *ui.Bitmap {
 	return a.agentIcons[source]
 }
 
+type agentSessionSummary struct {
+	ID, Title, Cwd, GitBranch, Stage, Tool, Model string
+	UpdatedAtMs                                   int64
+	NeedsAttention                                bool
+}
+
+type agentActionHit struct {
+	kind   string // "focus" | "folder" | "copy" | "refresh" | "prompt" | "sessions" | "dismiss" | "allow" | "deny" | "fallback" | "select_session"
+	source string
+	id     string // approval ID or session ID
+	rect   ui.Rect
+}
+
 type harness struct {
 	Source                                             string
 	Running                                            *bool
@@ -78,6 +93,19 @@ type harness struct {
 	Balance, SessionCost      *float64
 	Currency, BalanceCurrency string
 	UpdatedAtMs               int64
+
+	// Extended optional metadata (backwards-compatible with *-status.json).
+	SessionID, SessionTitle, Cwd, GitBranch string
+	ReasoningEffort, PermissionMode         string
+	LinesAdded, LinesRemoved, FilesChanged  int64
+	DurationMs, ApiDurationMs, TTFTMs       int64
+	Turns, Steps, RetryAttempt, RetryInMs   int64
+	LastError, PendingSummary               string
+	TodoDone, TodoTotal                     int
+	SubagentCount, BackgroundTasks          int
+	CompactCount                            int
+	Sessions                                []agentSessionSummary
+	ActiveCount, WaitingCount, ErrorCount   int
 }
 
 func formatCompactTokens(n int64) string {
@@ -159,6 +187,12 @@ func stageColor(stage string) ui.Color {
 	switch stage {
 	case "waiting":
 		return ui.Hex("#ffbf70")
+	case "error":
+		return ui.Hex("#ff6b6b")
+	case "retrying":
+		return ui.Hex("#f59e0b")
+	case "compacting":
+		return ui.Hex("#c084fc")
 	case "tool":
 		return ui.Hex("#a78bfa")
 	case "thinking":
@@ -253,7 +287,7 @@ func drawQuotaRing(p *ui.Painter, cx, cy, r float32, h *harness, alpha float32) 
 
 func (h harness) desktop() bool {
 	switch h.Source {
-	case sourceGrok, sourceTrae, sourceWorkBuddy, sourceQoder:
+	case sourceGrok, sourceTrae, sourceWorkBuddy, sourceCodeBuddy, sourceQoder, sourceOpenCode, sourceZCode:
 		return true
 	}
 	return false
@@ -265,6 +299,99 @@ func (h harness) periodLabel() string {
 	}
 	return "额度不可用"
 }
+
+func (h harness) badgeSuffix() string {
+	if h.WaitingCount > 1 {
+		return fmt.Sprintf("!%d", h.WaitingCount)
+	}
+	if h.WaitingCount == 1 && h.Stage != "waiting" {
+		return "!1"
+	}
+	if h.ErrorCount > 0 && h.Stage != "error" {
+		return "!"
+	}
+	if len(h.Sessions) > 1 {
+		return fmt.Sprintf("×%d", len(h.Sessions))
+	}
+	if h.ActiveCount > 1 {
+		return fmt.Sprintf("×%d", h.ActiveCount)
+	}
+	return ""
+}
+
+func (h harness) cacheHitPct() int {
+	total := h.InputTokens + h.CacheReadTokens
+	if total <= 0 || h.CacheReadTokens <= 0 {
+		return -1
+	}
+	return int(math.Round(float64(h.CacheReadTokens) * 100 / float64(total)))
+}
+
+func (h harness) hasContextMeta() bool {
+	return h.SessionTitle != "" || h.Cwd != "" || h.GitBranch != "" || h.ReasoningEffort != "" || h.PermissionMode != ""
+}
+
+func (h harness) hasInfoStrip() bool {
+	return h.LastError != "" || h.PendingSummary != "" || h.Stage == "error" || h.Stage == "compacting"
+}
+
+func (h harness) statsChipTexts() []string {
+	var chips []string
+	if d := formatDurationMs(h.DurationMs); d != "" {
+		chips = append(chips, "耗时 "+d)
+	}
+	if t := formatDurationMs(h.TTFTMs); t != "" {
+		chips = append(chips, "首字 "+t)
+	}
+	if h.LinesAdded > 0 || h.LinesRemoved > 0 {
+		chips = append(chips, fmt.Sprintf("+%d -%d", h.LinesAdded, h.LinesRemoved))
+	}
+	if h.TodoTotal > 0 {
+		chips = append(chips, fmt.Sprintf("待办 %d/%d", h.TodoDone, h.TodoTotal))
+	}
+	if h.SubagentCount > 0 {
+		chips = append(chips, fmt.Sprintf("子代理 %d", h.SubagentCount))
+	}
+	if h.BackgroundTasks > 0 {
+		chips = append(chips, fmt.Sprintf("后台 %d", h.BackgroundTasks))
+	}
+	if h.CompactCount > 0 {
+		chips = append(chips, fmt.Sprintf("压缩 %d", h.CompactCount))
+	}
+	return chips
+}
+
+func agentCardHeightFor(h *harness, pending *pendingApproval, showSessions bool) float32 {
+	if h == nil {
+		return dshCardH
+	}
+	// Top pad (12) + header (22) + metrics (22) + context/quota (22) + action toolbar (6+28+8) + bottom pad (21) = 141 -> dshCardH.
+	total := dshCardH
+	if h.hasContextMeta() {
+		total += 19
+	}
+	if pending != nil {
+		total += 56
+	} else if h.hasInfoStrip() {
+		total += 25
+	}
+	if len(h.statsChipTexts()) > 0 {
+		total += 22
+	}
+	if h.quotaGroup != "" {
+		total += 21
+	}
+	if h.otherQuota.hasQuota() {
+		total += 21
+	}
+	if showSessions && len(h.Sessions) > 1 {
+		rows := min(4, len(h.Sessions))
+		total += float32(rows)*22 + 8
+	}
+	return min(float32(height-pillBaseH-rowGap-edgeMargin-6), total)
+}
+
+const pillBaseH float32 = 34
 
 func (h harness) pillMetrics(mode string) (primary, secondary string) {
 	switch mode {
@@ -288,9 +415,13 @@ func (h harness) pillMetrics(mode string) (primary, secondary string) {
 		return "", ""
 	default: // 状态与用量
 		if h.desktop() && h.tokens() == 0 {
-			return h.label(), ""
+			return h.label(), h.badgeSuffix()
 		}
-		return h.label(), formatCompactTokens(h.tokens())
+		sec := formatCompactTokens(h.tokens())
+		if b := h.badgeSuffix(); b != "" {
+			sec += " " + b
+		}
+		return h.label(), sec
 	}
 }
 
@@ -421,6 +552,15 @@ func (h harness) label() string {
 	switch h.Stage {
 	case "waiting":
 		return "等待确认"
+	case "error":
+		return "运行出错"
+	case "retrying":
+		if h.RetryAttempt > 0 {
+			return fmt.Sprintf("重试 #%d", h.RetryAttempt)
+		}
+		return "自动重试"
+	case "compacting":
+		return "压缩上下文"
 	case "thinking":
 		return "思考中"
 	case "tool":
@@ -516,15 +656,54 @@ func statusFileAt(paths []string, source string, now time.Time) *harness {
 	return nil
 }
 
-type sessionTail struct {
-	path  string
-	size  int64
+var dshLedgerRe = regexp.MustCompile(`"id":"(session-[0-9a-fA-F\-]+)","input":(\d+),"output":(\d+),"cacheRead":(\d+),"cacheWrite":(\d+),"reasoning":(\d+),"calls":(\d+),"cost":([0-9.eE\+\-]+),"apiCost":([0-9.eE\+\-]+)`)
+
+type dshLedgerCache struct {
 	mtime time.Time
-	seq   int64
-	state harness
+	size  int64
+	costs map[string]float64
+}
+
+func (lc *dshLedgerCache) lookup(home, sessionID string) (float64, bool) {
+	if home == "" || sessionID == "" {
+		return 0, false
+	}
+	path := filepath.Join(home, "storages", "cost-meter", "ledger.json")
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0, false
+	}
+	if !info.ModTime().Equal(lc.mtime) || info.Size() != lc.size {
+		lc.mtime = info.ModTime()
+		lc.size = info.Size()
+		lc.costs = make(map[string]float64)
+		// Stream-bounded read (ledger.json can include large pricing tables).
+		if info.Size() <= 16<<20 {
+			if raw, err := os.ReadFile(path); err == nil {
+				for _, m := range dshLedgerRe.FindAllSubmatch(raw, -1) {
+					if cost, err := strconv.ParseFloat(string(m[8]), 64); err == nil && cost >= 0 {
+						lc.costs[string(m[1])] = cost
+					}
+				}
+			}
+		}
+	}
+	v, ok := lc.costs[sessionID]
+	return v, ok
+}
+
+type sessionTail struct {
+	path   string
+	size   int64
+	mtime  time.Time
+	seq    int64
+	home   string
+	ledger dshLedgerCache
+	state  harness
 }
 
 func (s *sessionTail) attach(home string) {
+	s.home = home
 	paths, _ := filepath.Glob(filepath.Join(home, "sessions", "*", "session-*", "session.v4.jsonl.zstd"))
 	var latest string
 	var newest time.Time
@@ -535,16 +714,34 @@ func (s *sessionTail) attach(home string) {
 		}
 	}
 	if latest == s.path {
+		// Still refresh ledger cost if updated.
+		if s.state.SessionID != "" {
+			if cost, ok := s.ledger.lookup(home, "session-"+s.state.SessionID); ok {
+				c := cost
+				s.state.SessionCost = &c
+				s.state.Currency = "CNY"
+			}
+		}
 		return
 	}
-	*s = sessionTail{path: latest}
+	lc := s.ledger
+	*s = sessionTail{path: latest, home: home, ledger: lc}
 	if latest == "" {
 		return
 	}
 	id := strings.TrimPrefix(filepath.Base(filepath.Dir(latest)), "session-")
+	s.state.Source = sourceDsh
+	s.state.SessionID = id
+	s.state.Currency = "CNY"
 	var cache struct {
 		Record struct {
 			Rows struct {
+				Title struct {
+					Val any `json:"val"`
+				} `json:"title"`
+				WorkingDirectory struct {
+					Val string `json:"val"`
+				} `json:"workingDirectory"`
 				TokenUsage struct {
 					Seq int64
 					Val struct {
@@ -554,10 +751,36 @@ func (s *sessionTail) attach(home string) {
 				ModelSelection struct {
 					Val struct{ LastUsed struct{ Model string } }
 				}
+				SessionStats struct {
+					Val struct {
+						Turns  int64 `json:"turns"`
+						Steps  int64 `json:"steps"`
+						LLMMs  int64 `json:"llmMs"`
+						ToolMs int64 `json:"toolMs"`
+						TTFTMs int64 `json:"ttftMs"`
+					} `json:"val"`
+				} `json:"sessionStats"`
+				Permissions struct {
+					Val struct {
+						Preset   string `json:"preset"`
+						Approval string `json:"approval"`
+					} `json:"val"`
+				} `json:"permissions"`
+				Todos struct {
+					Val []struct {
+						Status string `json:"status"`
+					} `json:"val"`
+				} `json:"todos"`
+				UserQuestions struct {
+					Val struct {
+						Questions []any `json:"questions"`
+					} `json:"val"`
+				} `json:"userQuestions"`
 			}
 		}
 	}
-	if readJSON(filepath.Join(home, "storages", "session_projcache", "sessions", id+".json"), 16<<20, &cache) {
+	if readJSON(filepath.Join(home, "storages", "session_projcache", "sessions", "session-"+id+".json"), 16<<20, &cache) ||
+		readJSON(filepath.Join(home, "storages", "session_projcache", "sessions", id+".json"), 16<<20, &cache) {
 		rows := cache.Record.Rows
 		u := rows.TokenUsage.Val.Totals
 		s.seq = rows.TokenUsage.Seq
@@ -565,6 +788,41 @@ func (s *sessionTail) attach(home string) {
 		s.state.OutputTokens = u.OutputTokens
 		s.state.CacheReadTokens = u.CacheReadTokens
 		s.state.Model = rows.ModelSelection.Val.LastUsed.Model
+		if titleStr, ok := rows.Title.Val.(string); ok && titleStr != "" {
+			s.state.SessionTitle = sanitizeSummary(titleStr, 48)
+		}
+		if rows.WorkingDirectory.Val != "" {
+			s.state.Cwd = rows.WorkingDirectory.Val
+		}
+		st := rows.SessionStats.Val
+		s.state.Turns = st.Turns
+		s.state.Steps = st.Steps
+		s.state.DurationMs = st.LLMMs + st.ToolMs
+		s.state.ApiDurationMs = st.LLMMs
+		if st.Steps > 0 && st.TTFTMs > 0 {
+			s.state.TTFTMs = st.TTFTMs / st.Steps
+		}
+		if rows.Permissions.Val.Approval != "" {
+			s.state.PermissionMode = rows.Permissions.Val.Approval
+		} else if rows.Permissions.Val.Preset != "" {
+			s.state.PermissionMode = rows.Permissions.Val.Preset
+		}
+		if len(rows.Todos.Val) > 0 {
+			s.state.TodoTotal = len(rows.Todos.Val)
+			for _, td := range rows.Todos.Val {
+				if td.Status == "completed" || td.Status == "done" {
+					s.state.TodoDone++
+				}
+			}
+		}
+		if len(rows.UserQuestions.Val.Questions) > 0 {
+			s.state.WaitingCount = max(s.state.WaitingCount, len(rows.UserQuestions.Val.Questions))
+		}
+	}
+	if cost, ok := s.ledger.lookup(home, "session-"+id); ok {
+		c := cost
+		s.state.SessionCost = &c
+		s.state.Currency = "CNY"
 	}
 }
 func (s *sessionTail) event(line []byte) {
@@ -717,6 +975,57 @@ func mergeStatus(override *harness, base harness) *harness {
 	if override.PlanType == "" {
 		override.PlanType = base.PlanType
 	}
+	if override.SessionID == "" {
+		override.SessionID = base.SessionID
+	}
+	if override.SessionTitle == "" {
+		override.SessionTitle = base.SessionTitle
+	}
+	if override.Cwd == "" {
+		override.Cwd = base.Cwd
+	}
+	if override.GitBranch == "" {
+		override.GitBranch = base.GitBranch
+	}
+	if override.ReasoningEffort == "" {
+		override.ReasoningEffort = base.ReasoningEffort
+	}
+	if override.PermissionMode == "" {
+		override.PermissionMode = base.PermissionMode
+	}
+	if override.DurationMs == 0 {
+		override.DurationMs = base.DurationMs
+	}
+	if override.TTFTMs == 0 {
+		override.TTFTMs = base.TTFTMs
+	}
+	if override.LinesAdded == 0 && override.LinesRemoved == 0 {
+		override.LinesAdded, override.LinesRemoved = base.LinesAdded, base.LinesRemoved
+	}
+	if override.TodoTotal == 0 {
+		override.TodoDone, override.TodoTotal = base.TodoDone, base.TodoTotal
+	}
+	if override.SubagentCount == 0 {
+		override.SubagentCount = base.SubagentCount
+	}
+	if override.BackgroundTasks == 0 {
+		override.BackgroundTasks = base.BackgroundTasks
+	}
+	if override.CompactCount == 0 {
+		override.CompactCount = base.CompactCount
+	}
+	if override.PendingSummary == "" {
+		override.PendingSummary = base.PendingSummary
+	}
+	if override.LastError == "" {
+		override.LastError = base.LastError
+	}
+	if len(override.Sessions) == 0 {
+		override.Sessions = base.Sessions
+		override.ActiveCount = base.ActiveCount
+		override.WaitingCount = base.WaitingCount
+		override.ErrorCount = base.ErrorCount
+	}
 	return override
 }
 
@@ -740,6 +1049,15 @@ func (a *app) monitorHarness() {
 	}
 	ctx, stop := context.WithCancel(context.Background())
 	a.stopHarness = stop
+	if a.alerts == nil {
+		a.alerts = newAlertEngine()
+	}
+	if a.stats == nil {
+		a.stats = newStatsTracker()
+	}
+	if a.preferredSessions == nil {
+		a.preferredSessions = make(map[string]string)
+	}
 	go func() {
 		userProfile := os.Getenv("USERPROFILE")
 		dshHome := filepath.Join(userProfile, ".dsh")
@@ -750,7 +1068,10 @@ func (a *app) monitorHarness() {
 		codexDir := filepath.Join(codexHome, "sessions")
 		codexAuth := filepath.Join(codexHome, "auth.json")
 		agyHome := filepath.Join(userProfile, ".gemini", "antigravity")
-		agyDir := filepath.Join(agyHome, "brain")
+		agyBrainDirs := []string{
+			filepath.Join(agyHome, "brain"),
+			filepath.Join(userProfile, ".gemini", "antigravity-cli", "brain"),
+		}
 		agyDaemonDir := filepath.Join(agyHome, "daemon")
 		claudeHome := os.Getenv("CLAUDE_CONFIG_DIR")
 		if claudeHome == "" {
@@ -768,9 +1089,9 @@ func (a *app) monitorHarness() {
 		}
 
 		var dshSession sessionTail
-		var cdxSession codexTail
-		var agySession antigravityTail
-		var cldSession claudeTail
+		codexPool := make(map[string]*codexTail)
+		agyPool := make(map[string]*antigravityTail)
+		claudePool := make(map[string]*claudeTail)
 		var cldMtime time.Time
 		var cldHasFile bool
 		var cdxQuota, agyQuota, cldQuota quotaPoller
@@ -779,37 +1100,119 @@ func (a *app) monitorHarness() {
 		var flags agentFlags
 		for ctx.Err() == nil {
 			now := time.Now()
+			// Drain manual quota refresh requests immediately.
+			for drained := false; !drained && a.quotaRefresh != nil; {
+				select {
+				case src := <-a.quotaRefresh:
+					switch src {
+					case sourceCodex:
+						cdxQuota.forceNext(now)
+					case sourceAntigravity:
+						agyQuota.forceNext(now)
+					case sourceClaude:
+						cldQuota.forceNext(now)
+					case sourceGrok:
+						for _, d := range desktops {
+							if d.id == sourceGrok {
+								d.quota.forceNext(now)
+							}
+						}
+					}
+				default:
+					drained = true
+				}
+			}
+
+			a.prefMu.Lock()
+			pref := make(map[string]string, len(a.preferredSessions))
+			for k, v := range a.preferredSessions {
+				pref[k] = v
+			}
+			a.prefMu.Unlock()
+
 			if now.Sub(scan) >= 2*time.Second {
 				scan = now
 				flags = detectRunningAgents()
 				for _, d := range desktops {
+					d.preferredID = pref[d.id]
 					d.scan(userProfile, os.Getenv("APPDATA"), flags.desktop[d.id], now)
 				}
 				if cfg.DshEnabled && flags.dsh {
 					dshSession.attach(dshHome)
 				} else {
-					dshSession = sessionTail{}
+					dshSession = sessionTail{ledger: dshSession.ledger}
 				}
 				if cfg.CodexEnabled && flags.codex {
-					cdxSession.attach(codexDir)
+					cands := recentCodexSessions(codexDir, 5, 24*time.Hour)
+					keep := make(map[string]bool, len(cands))
+					for _, cand := range cands {
+						keep[cand.path] = true
+						ct, ok := codexPool[cand.path]
+						if !ok {
+							ct = &codexTail{state: harness{Source: sourceCodex, Stage: "idle"}}
+							ct.tail.reset(cand.path, 4<<20)
+							ct.peekHead(cand.path)
+							codexPool[cand.path] = ct
+						}
+					}
+					for k := range codexPool {
+						if !keep[k] {
+							delete(codexPool, k)
+						}
+					}
 				} else {
-					cdxSession = codexTail{}
+					codexPool = make(map[string]*codexTail)
 					cdxQuota = quotaPoller{}
 				}
 				if cfg.AntigravityEnabled && flags.antigravity {
-					agySession.attach(agyDir)
+					cands := recentAntigravitySessions(agyBrainDirs, 5)
+					keep := make(map[string]bool, len(cands))
+					for _, cand := range cands {
+						keep[cand.path] = true
+						gt, ok := agyPool[cand.path]
+						if !ok {
+							gt = &antigravityTail{}
+							gt.attachPath(cand.path)
+							agyPool[cand.path] = gt
+						}
+					}
+					for k := range agyPool {
+						if !keep[k] {
+							delete(agyPool, k)
+						}
+					}
 				} else {
-					agySession = antigravityTail{}
+					agyPool = make(map[string]*antigravityTail)
 					agyQuota = quotaPoller{}
 				}
 				if cfg.ClaudeEnabled {
-					cldMtime, cldHasFile = cldSession.attach(claudeDir)
+					cands := recentProjectSessions(claudeDir, 5)
+					cldHasFile = len(cands) > 0
+					if cldHasFile {
+						cldMtime = cands[0].mtime
+					}
 					if !flags.claude && !(cldHasFile && now.Sub(cldMtime) <= 120*time.Second) {
-						cldSession = claudeTail{}
+						claudePool = make(map[string]*claudeTail)
 						cldQuota = quotaPoller{}
+					} else {
+						keep := make(map[string]bool, len(cands))
+						for _, cand := range cands {
+							keep[cand.path] = true
+							ct, ok := claudePool[cand.path]
+							if !ok {
+								ct = &claudeTail{}
+								ct.attachPath(cand.path)
+								claudePool[cand.path] = ct
+							}
+						}
+						for k := range claudePool {
+							if !keep[k] {
+								delete(claudePool, k)
+							}
+						}
 					}
 				} else {
-					cldSession = claudeTail{}
+					claudePool = make(map[string]*claudeTail)
 					cldHasFile = false
 				}
 			}
@@ -834,8 +1237,31 @@ func (a *app) monitorHarness() {
 				ov := statusFileAt([]string{filepath.Join(root, "codex-status.json")}, sourceCodex, now)
 				if flags.codex {
 					q := cdxQuota.refresh(ctx, now, codexAuth, 30*time.Second, fetchCodexQuota)
-					cdxSession.pump()
-					base := cdxSession.withQuota(now, q, cdxQuota.modified)
+					var snaps []harness
+					var newestQuota *codexTail
+					for _, ct := range codexPool {
+						if ct.tail.pump(ct.event) || ct.state.SessionTitle == "" {
+							ct.enrichFromSQLite(codexHome)
+						}
+						snaps = append(snaps, ct.withQuota(now, q, cdxQuota.modified))
+						if newestQuota == nil || ct.quotaAt.After(newestQuota.quotaAt) {
+							newestQuota = ct
+						}
+					}
+					var base harness
+					if len(snaps) > 0 {
+						base = selectPrimaryHarness(snaps, pref[sourceCodex], now)
+						base.Sessions, base.ActiveCount, base.WaitingCount, base.ErrorCount = summarizeSessions(snaps, 5*time.Minute, now)
+						if newestQuota != nil {
+							nq := newestQuota.withQuota(now, q, cdxQuota.modified)
+							if nq.hasQuota() {
+								base.quotaWindows = nq.quotaWindows
+								base.PlanType = nq.PlanType
+							}
+						}
+					} else {
+						base = (&codexTail{state: harness{Source: sourceCodex, Stage: "idle"}}).withQuota(now, q, cdxQuota.modified)
+					}
 					sources = append(sources, mergeStatus(ov, base))
 				} else if ov != nil {
 					sources = append(sources, ov)
@@ -845,9 +1271,19 @@ func (a *app) monitorHarness() {
 			if cfg.AntigravityEnabled {
 				ov := statusFileAt([]string{filepath.Join(root, "antigravity-status.json")}, sourceAntigravity, now)
 				if flags.antigravity {
-					agySession.pump()
 					q := agyQuota.refresh(ctx, now, agyDaemonDir, time.Minute, fetchAntigravityQuota)
-					base := agySession.snapshot(now)
+					var snaps []harness
+					for _, gt := range agyPool {
+						gt.pump()
+						snaps = append(snaps, gt.snapshot(now))
+					}
+					var base harness
+					if len(snaps) > 0 {
+						base = selectPrimaryHarness(snaps, pref[sourceAntigravity], now)
+						base.Sessions, base.ActiveCount, base.WaitingCount, base.ErrorCount = summarizeSessions(snaps, 5*time.Minute, now)
+					} else {
+						base = harness{Source: sourceAntigravity, Provider: "google", Stage: "idle"}
+					}
 					if ov != nil && ov.Model != "" {
 						base.Model = ov.Model
 					}
@@ -863,10 +1299,18 @@ func (a *app) monitorHarness() {
 				claudeActive := flags.claude || (cldHasFile && now.Sub(cldMtime) <= 120*time.Second)
 				if claudeActive {
 					q := cldQuota.refresh(ctx, now, claudeCred, 5*time.Minute, fetchClaudeQuota)
-					if cldSession.tail.path != "" {
-						cldSession.pump()
+					var snaps []harness
+					for _, ct := range claudePool {
+						ct.pump()
+						snaps = append(snaps, ct.snapshot(now))
 					}
-					base := cldSession.snapshot(now)
+					var base harness
+					if len(snaps) > 0 {
+						base = selectPrimaryHarness(snaps, pref[sourceClaude], now)
+						base.Sessions, base.ActiveCount, base.WaitingCount, base.ErrorCount = summarizeSessions(snaps, 5*time.Minute, now)
+					} else {
+						base = harness{Source: sourceClaude, Provider: "anthropic", Currency: "USD", Stage: "idle"}
+					}
 					base.quotaWindows = q.quotaWindows
 					sources = append(sources, mergeStatus(ov, base))
 				} else if ov != nil {
@@ -881,6 +1325,19 @@ func (a *app) monitorHarness() {
 				} else if ov != nil {
 					sources = append(sources, ov)
 				}
+			}
+
+			// Overlay live Hook events & active approval requests.
+			if a.bridge != nil {
+				for _, h := range sources {
+					a.bridge.applyLive(h, now)
+				}
+			}
+
+			a.stats.observe(sources, now)
+			var alert *alertAction
+			if cfg.AutoExpandAlerts || cfg.NotifyToast || cfg.NotifySound {
+				alert = a.alerts.evaluate(sources, cfg, now)
 			}
 
 			a.win.Update(func() {
@@ -907,6 +1364,24 @@ func (a *app) monitorHarness() {
 				if picked == nil && a.openSource != "" {
 					a.setExpanded(a.expanded, "")
 				}
+				// Auto-expand on alert transitions (never steal focus!).
+				if alert != nil && !a.expanded {
+					if cfg.AutoExpandAlerts && (a.bridge == nil || a.bridge.firstPending() == nil) {
+						a.setExpanded(false, alert.source)
+						a.alerts.markAutoOpen(alert.source, alert.duration, now)
+					}
+					if cfg.NotifyToast || cfg.NotifySound {
+						targetSrc := alert.source
+						fireSystemAlert(alert, cfg, func() {
+							a.win.Update(func() {
+								a.setExpanded(false, targetSrc)
+							})
+						})
+					}
+				} else if a.openSource != "" && a.alerts.shouldAutoClose(a.openSource, now) && (a.bridge == nil || a.bridge.pendingFor(a.openSource) == nil) {
+					a.alerts.clearAutoOpen()
+					a.setExpanded(false, "")
+				}
 				a.visibility()
 			})
 			wait := 2 * time.Second
@@ -916,17 +1391,30 @@ func (a *app) monitorHarness() {
 			select {
 			case <-ctx.Done():
 				return
+			case <-a.wakeMonitor:
 			case <-time.After(wait):
 			}
 		}
 	}()
 }
-func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph float32, mode string) {
+func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph float32, mode string) []agentActionHit {
 	if h == nil || r.W <= 1 || r.H <= 1 {
-		return
+		return nil
 	}
+	var hits []agentActionHit
+	now := time.Now()
 	rad := min(r.H/2, radius)
 	p.Fill(r, black, rad)
+	var pending *pendingApproval
+	if a.bridge != nil {
+		pending = a.bridge.pendingFor(h.Source)
+	}
+	needPulse := (h.Stage == "waiting" || h.Stage == "error" || h.Stage == "retrying" || pending != nil) && (a.alerts == nil || !a.alerts.isDismissed(h) || pending != nil)
+	pulse := float32(0.5 + 0.5*math.Sin(float64(now.UnixNano())/1e9*5.2))
+	if needPulse && morph < 0.7 {
+		p.Stroke(r, stageColor(h.Stage).Alpha(0.28+0.36*pulse), rad, 1.2)
+	}
+
 	p.Clip(r, rad, func() {
 		dot := stageColor(h.Stage)
 		ico := a.agentIcon(h.Source)
@@ -951,12 +1439,18 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph floa
 				if ico != nil && alpha > 0.2 {
 					p.Image(ico, rect(r.X+(r.W-pillIconSize)/2, cy-pillIconSize/2, pillIconSize, pillIconSize), ui.Contain)
 				}
+				if needPulse {
+					p.Fill(rect(r.X+r.W-12, r.Y+5, 6, 6), dot.Alpha((0.65+0.35*pulse)*alpha), 3)
+				}
 			} else {
 				if ico != nil && alpha > 0.2 {
 					p.Image(ico, rect(px, cy-pillIconSize/2, pillIconSize, pillIconSize), ui.Contain)
 					px += pillIconSize + pillIconGap
 				}
 				if showDot {
+					if needPulse {
+						p.Fill(rect(px-2.5, cy-pillDotSize/2-2.5, pillDotSize+5, pillDotSize+5), dot.Alpha(0.28*pulse*alpha), (pillDotSize+5)/2)
+					}
 					p.Fill(rect(px, cy-pillDotSize/2, pillDotSize, pillDotSize), dot.Alpha(alpha), pillDotSize/2)
 					px += pillDotSize + pillDotGap
 				}
@@ -980,8 +1474,12 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph floa
 					rightX -= pillRingSize + pillRingGap
 				}
 				if secondary != "" && r.W > 78 {
+					sc := dim.Alpha(alpha)
+					if strings.Contains(secondary, "!") {
+						sc = ui.Hex("#ffbf70").Alpha(alpha)
+					}
 					tw := measure(p, secondary, 10.5)
-					p.Text(rightX-tw, cy-7, secondary, 10.5, dim.Alpha(alpha))
+					p.Text(rightX-tw, cy-7, secondary, 10.5, sc)
 				}
 			}
 		}
@@ -989,96 +1487,395 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph floa
 		// Expanded card layer (fades in as morph approaches 1).
 		if morph > 0.3 {
 			alpha := max(0, min(1, (morph-0.3)/0.5))
-			x, y := r.X+16, r.Y+14
+			x, y := r.X+14, r.Y+12
+			innerW := r.W - 28
+			rightEdge := r.X + r.W - 14
+
+			// Subtle top hairline border glow when waiting or error.
+			if pending != nil {
+				p.Stroke(r, ui.Hex("#ffbf70").Alpha(0.45*alpha), rad, 1.2)
+			} else if h.Stage == "error" {
+				p.Stroke(r, ui.Hex("#ff6b6b").Alpha(0.35*alpha), rad, 1)
+			} else {
+				p.Stroke(r, white.Alpha(0.08*alpha), rad, 1)
+			}
+
 			// Row 1: icon + status dot + stage + tool/model + source badge
 			hx := x
 			if ico != nil && alpha > 0.2 {
 				p.Image(ico, rect(hx, y+2, 16, 16), ui.Contain)
 				hx += 22
 			}
-			p.Fill(rect(hx, y+5, 9, 9), dot.Alpha(alpha), 4.5)
-			hx += 15
+			p.Fill(rect(hx, y+5.5, 8.5, 8.5), dot.Alpha(alpha), 4.25)
+			hx += 14
 			title := h.label()
-			p.Text(hx, y-1, title, 15, white.Alpha(alpha))
-			tw := measure(p, title, 15)
+			p.Text(hx, y-0.5, title, 14.5, white.Alpha(alpha))
+			tw := measure(p, title, 14.5)
 
 			badgeText := h.sourceLabel()
 			if h.PlanType != "" {
 				badgeText = fmt.Sprintf("%s · %s", badgeText, strings.ToUpper(h.PlanType[:1])+h.PlanType[1:])
 			}
 			bw := measure(p, badgeText, 10) + 12
-			bx := r.X + r.W - 16 - bw
+			bx := rightEdge - bw
 			badge := rect(bx, y+1, bw, 18)
 			p.Fill(badge, white.Alpha(0.09*alpha), 5)
 			p.Text(badge.X+6, badge.Y+2, badgeText, 10, ui.Hex("#d4d4da").Alpha(alpha))
 
-			chipX := hx + tw + 8
-			maxChipW := max(0, bx-8-chipX)
+			chipX := hx + tw + 7
+			maxChipW := max(0, bx-7-chipX)
 			if h.Tool != "" && maxChipW > 28 {
-				toolW := min(maxChipW, min(124, measure(p, h.Tool, 10.5)+12))
+				toolW := min(maxChipW, min(118, measure(p, h.Tool, 10)+12))
 				chip := rect(chipX, y+1, toolW, 18)
 				p.Fill(chip, white.Alpha(0.09*alpha), 5)
 				p.Clip(chip, 5, func() {
-					p.Text(chip.X+6, chip.Y+2, h.Tool, 10.5, ui.Hex("#c4c4ca").Alpha(alpha))
+					p.Text(chip.X+6, chip.Y+2, h.Tool, 10, ui.Hex("#d0d0d8").Alpha(alpha))
 				})
 			} else if h.Model != "" && maxChipW > 28 {
 				p.Clip(rect(chipX, y+1, maxChipW, 18), 0, func() {
-					p.Text(chipX, y+2, h.Model, 11, ui.Hex("#7e7e86").Alpha(alpha))
+					p.Text(chipX, y+2.5, h.Model, 10.5, ui.Hex("#8c8c96").Alpha(alpha))
 				})
 			}
+			y += 22
 
-			// Row 2: Token usage + optional cost/balance
-			by := y + 29
+			// Row 2 (optional): project / branch / session title + effort/permission
+			if h.hasContextMeta() {
+				var meta []string
+				if f := shortFolderName(h.Cwd); f != "" {
+					meta = append(meta, f)
+				}
+				if h.GitBranch != "" {
+					meta = append(meta, h.GitBranch)
+				}
+				if h.SessionTitle != "" {
+					meta = append(meta, h.SessionTitle)
+				}
+				rightChip := ""
+				if h.ReasoningEffort != "" {
+					rightChip = h.ReasoningEffort
+				} else if h.PermissionMode != "" && len(h.PermissionMode) <= 14 {
+					rightChip = h.PermissionMode
+				}
+				rcW := float32(0)
+				if rightChip != "" {
+					rcW = measure(p, rightChip, 9.5) + 10
+					rcRect := rect(rightEdge-rcW, y+1, rcW, 15)
+					p.Fill(rcRect, white.Alpha(0.07*alpha), 4)
+					p.Text(rcRect.X+5, rcRect.Y+1.5, rightChip, 9.5, ui.Hex("#a0a0aa").Alpha(alpha))
+					rcW += 6
+				}
+				if len(meta) > 0 {
+					lineText := strings.Join(meta, " · ")
+					p.Clip(rect(x, y, max(0, innerW-rcW), 16), 0, func() {
+						p.Text(x, y+1, lineText, 10.5, ui.Hex("#9c9ca6").Alpha(alpha))
+					})
+				}
+				y += 19
+			}
+
+			// Approval Banner (real-time interactive Hook permission!)
+			if pending != nil {
+				banner := rect(x, y+2, innerW, 50)
+				p.Fill(banner, ui.Hex("#ffbf70").Alpha(0.11*alpha), 9)
+				p.Stroke(banner, ui.Hex("#ffbf70").Alpha(0.38*alpha), 9, 1)
+				totalDur := pending.Deadline.Sub(pending.CreatedAt)
+				rem := pending.Deadline.Sub(now)
+				frac := float32(0)
+				if totalDur > 0 && rem > 0 {
+					frac = clamp32(float32(rem)/float32(totalDur), 0, 1)
+				}
+				// Countdown progress strip along top edge of banner.
+				barRect := rect(banner.X+8, banner.Y+4, (banner.W-16)*frac, 2)
+				p.Fill(rect(banner.X+8, banner.Y+4, banner.W-16, 2), white.Alpha(0.08*alpha), 1)
+				if barRect.W > 0.5 {
+					p.Fill(barRect, ui.Hex("#ffbf70").Alpha(0.9*alpha), 1)
+				}
+				promptText := pending.Summary
+				if promptText == "" {
+					promptText = pending.ToolName
+				}
+				if pending.ToolName != "" && !strings.HasPrefix(strings.ToLower(promptText), strings.ToLower(pending.ToolName)) {
+					promptText = pending.ToolName + ": " + promptText
+				}
+				p.Clip(rect(banner.X+8, banner.Y+8, banner.W-16, 16), 0, func() {
+					p.Text(banner.X+8, banner.Y+8, promptText, 10.5, white.Alpha(0.94*alpha))
+				})
+
+				by := banner.Y + 26
+				remText := fmt.Sprintf("%ds", max(0, int(math.Ceil(rem.Seconds()))))
+				p.Text(banner.X+8, by+3, remText+" 后交回原窗口", 9.5, ui.Hex("#d9b478").Alpha(alpha))
+
+				// Right-aligned Allow / Deny / Original Window buttons
+				btnDefs := []struct {
+					kind, label string
+					bg, fg      ui.Color
+					w           float32
+				}{
+					{"allow", "允许", ui.Hex("#2dd4a0"), ui.Hex("#072219"), 44},
+					{"deny", "拒绝", ui.Hex("#ff6b6b"), ui.Hex("#2a0909"), 44},
+					{"fallback", "原窗口", white.Alpha(0.14), white, 50},
+				}
+				curRight := banner.X + banner.W - 8
+				for idx := len(btnDefs) - 1; idx >= 0; idx-- {
+					bd := btnDefs[idx]
+					br := rect(curRight-bd.w, by, bd.w, 19)
+					hover := a.hoverHit != "" && a.hoverHit == bd.kind+"|"+pending.ID
+					bgA := alpha
+					if hover {
+						bgA = min(1, alpha+0.15)
+					}
+					p.Fill(br, bd.bg.Alpha(bgA), 5)
+					if hover {
+						p.Stroke(br, white.Alpha(0.35*alpha), 5, 1)
+					}
+					lw := measure(p, bd.label, 10)
+					p.Text(br.X+(br.W-lw)/2, br.Y+2.5, bd.label, 10, bd.fg.Alpha(alpha))
+					hits = append(hits, agentActionHit{kind: bd.kind, source: h.Source, id: pending.ID, rect: br})
+					curRight -= bd.w + 5
+				}
+				y += 56
+			} else if h.hasInfoStrip() {
+				stripCol := ui.Hex("#ffbf70")
+				stripTxt := h.PendingSummary
+				if h.Stage == "error" || (h.LastError != "" && h.Stage != "waiting") {
+					stripCol = ui.Hex("#ff6b6b")
+					if h.LastError != "" {
+						stripTxt = h.LastError
+					} else {
+						stripTxt = "运行异常，请检查原窗口"
+					}
+				} else if h.Stage == "compacting" {
+					stripCol = ui.Hex("#c084fc")
+					if stripTxt == "" {
+						stripTxt = "正在压缩上下文…"
+					}
+				}
+				strip := rect(x, y+2, innerW, 20)
+				p.Fill(strip, stripCol.Alpha(0.12*alpha), 6)
+				p.Stroke(strip, stripCol.Alpha(0.28*alpha), 6, 1)
+				p.Clip(rect(strip.X+8, strip.Y+2, strip.W-16, 16), 0, func() {
+					p.Text(strip.X+8, strip.Y+2.5, stripTxt, 10, stripCol.MixOklab(white, 0.35).Alpha(alpha))
+				})
+				y += 25
+			}
+
+			// Metrics Row: Token usage (+ cache hit %) + optional cost/balance
+			y += 3
 			metrics := fmt.Sprintf("输入 %s · 输出 %s · 缓存 %s", formatCompactTokens(h.InputTokens), formatCompactTokens(h.OutputTokens), formatCompactTokens(h.CacheReadTokens))
+			if pct := h.cacheHitPct(); pct >= 0 {
+				metrics += fmt.Sprintf(" (%d%%)", pct)
+			}
 			if h.desktop() && h.tokens() == 0 {
 				metrics = "Token 用量 --"
 			}
-			p.Text(x, by, metrics, 11.5, dim.Alpha(alpha))
+			p.Text(x, y, metrics, 10.5, dim.Alpha(alpha))
 			if money := h.money(); money != "" {
-				mw := measure(p, money, 11)
-				p.Text(r.X+r.W-16-mw, by, money, 11, white.Alpha(0.88*alpha))
+				mw := measure(p, money, 10.5)
+				p.Text(rightEdge-mw, y, money, 10.5, white.Alpha(0.88*alpha))
+			}
+			y += 19
+
+			// Stats Chips Row (optional)
+			if chips := h.statsChipTexts(); len(chips) > 0 {
+				cx := x
+				for _, ch := range chips {
+					cw := measure(p, ch, 9.5) + 10
+					if cx+cw > rightEdge {
+						break
+					}
+					cr := rect(cx, y+1, cw, 16)
+					tc := ui.Hex("#b8b8c2")
+					if strings.HasPrefix(ch, "+") {
+						tc = mint
+					} else if strings.HasPrefix(ch, "待办") {
+						tc = ui.Hex("#7dd3fc")
+					}
+					p.Fill(cr, white.Alpha(0.06*alpha), 4)
+					p.Text(cr.X+5, cr.Y+2, ch, 9.5, tc.Alpha(alpha))
+					cx += cw + 5
+				}
+				y += 22
 			}
 
-			// Row 3: Context length + 5h & weekly quotas
-			qy := by + 23
+			// Context & Quotas Row (with reset countdown!)
+			y += 2
 			ctxStr := h.contextLong()
 			if ctxStr == "" {
 				ctxStr = "上下文 --"
 			}
-			p.Text(x, qy, ctxStr, 11, ui.Hex("#a8a8b2").Alpha(alpha))
+			p.Text(x, y, ctxStr, 10.5, ui.Hex("#a8a8b2").Alpha(alpha))
 
 			if h.desktop() && !h.hasQuota() {
 				info := h.periodLabel()
+				if h.periodUsage != nil && h.periodUsage.reset > 0 {
+					if cd := formatResetCountdown(h.periodUsage.reset, now); cd != "" {
+						info += " (" + cd + ")"
+					}
+				}
 				color := dim
 				if h.periodUsage != nil {
 					color = quotaColor(&h.periodUsage.used, dim)
 				}
-				p.Text(r.X+r.W-16-measure(p, info, 11), qy, info, 11, color.Alpha(alpha))
-				return
+				p.Text(rightEdge-measure(p, info, 10.5), y, info, 10.5, color.Alpha(alpha))
+				y += 20
+			} else {
+				drawQuota := func(label string, w quotaWindows, qy float32) {
+					if label != "" {
+						p.Text(x, qy, label, 10.5, dim.Alpha(alpha))
+					}
+					color := ui.Hex("#a8a8b2")
+					week := "周 " + remainingPct(w.QuotaWeekUsed)
+					if w.QuotaWeekUsed != nil && w.QuotaWeekReset > 0 {
+						if cd := formatResetCountdown(w.QuotaWeekReset, now); cd != "" {
+							week += " (" + cd + ")"
+						}
+					}
+					short := "5h " + remainingPct(w.Quota5hUsed)
+					if w.Quota5hUsed != nil && w.Quota5hReset > 0 {
+						if cd := formatResetCountdown(w.Quota5hReset, now); cd != "" {
+							short += " (" + cd + ")"
+						}
+					}
+					weekX := rightEdge - measure(p, week, 10)
+					sep := " · "
+					sepX := weekX - measure(p, sep, 10)
+					p.Text(weekX, qy, week, 10, quotaColor(w.QuotaWeekUsed, color).Alpha(alpha))
+					p.Text(sepX, qy, sep, 10, color.Alpha(alpha))
+					p.Text(sepX-measure(p, short, 10), qy, short, 10, quotaColor(w.Quota5hUsed, color).Alpha(alpha))
+				}
+				if h.quotaGroup != "" {
+					y += 21
+				}
+				drawQuota(h.quotaGroup, h.quotaWindows, y)
+				if h.otherQuota.hasQuota() {
+					y += 21
+					drawQuota(h.otherGroup, h.otherQuota, y)
+				}
+				y += 20
 			}
 
-			drawQuota := func(label string, w quotaWindows, y float32) {
-				if label != "" {
-					p.Text(x, y, label, 11, dim.Alpha(alpha))
+			// Action Toolbar (non-focus-stealing inline buttons!)
+			y += 6
+			type tbBtn struct{ kind, label string }
+			var btns []tbBtn
+			btns = append(btns, tbBtn{"focus", "跳转"})
+			if h.Cwd != "" {
+				btns = append(btns, tbBtn{"folder", "目录"})
+			}
+			copyLbl := "复制"
+			if now.Before(a.copiedUntil) {
+				copyLbl = "已复制"
+			}
+			btns = append(btns, tbBtn{"copy", copyLbl})
+			if supportsQuotaRefresh(h.Source) {
+				btns = append(btns, tbBtn{"refresh", "刷额度"})
+			}
+			if supportsQuickPrompt(h.Source) {
+				btns = append(btns, tbBtn{"prompt", "追问"})
+			}
+			if len(h.Sessions) > 1 {
+				lbl := fmt.Sprintf("会话 %d", len(h.Sessions))
+				if a.sessionsMenuOpen == h.Source {
+					lbl += " ▾"
 				}
-				color := ui.Hex("#a8a8b2")
-				right := r.X + r.W - 16
-				week := "周 " + remainingPct(w.QuotaWeekUsed)
-				short := "剩余 5h " + remainingPct(w.Quota5hUsed)
-				weekX := right - measure(p, week, 11)
-				sep := " · "
-				sepX := weekX - measure(p, sep, 11)
-				p.Text(weekX, y, week, 11, quotaColor(w.QuotaWeekUsed, color).Alpha(alpha))
-				p.Text(sepX, y, sep, 11, color.Alpha(alpha))
-				p.Text(sepX-measure(p, short, 11), y, short, 11, quotaColor(w.Quota5hUsed, color).Alpha(alpha))
+				btns = append(btns, tbBtn{"sessions", lbl})
 			}
-			if h.quotaGroup != "" {
-				qy += 21
+			if (h.Stage == "waiting" || h.Stage == "error" || h.Stage == "done") && pending == nil {
+				btns = append(btns, tbBtn{"dismiss", "忽略"})
 			}
-			drawQuota(h.quotaGroup, h.quotaWindows, qy)
-			if h.otherQuota.hasQuota() {
-				drawQuota(h.otherGroup, h.otherQuota, qy+21)
+
+			const tbFont, tbH, tbGap, tbPad = float32(11.5), float32(28), float32(5), float32(9)
+			tbY := y
+			textTotal := float32(0)
+			for _, b := range btns {
+				textTotal += measure(p, b.label, tbFont)
+			}
+			pad := tbPad
+			if n := len(btns); n > 0 {
+				if avail := innerW - tbGap*float32(n-1) - textTotal; avail/float32(n) < pad {
+					pad = max(float32(4), avail/float32(n))
+				}
+			}
+			bxCur := x
+			for _, b := range btns {
+				tw := measure(p, b.label, tbFont)
+				bw := tw + pad*2
+				if bxCur+bw > rightEdge {
+					break
+				}
+				br := rect(bxCur, tbY, bw, tbH)
+				hk := b.kind + "|" + h.Source
+				active := (b.kind == "sessions" && a.sessionsMenuOpen == h.Source) || (b.kind == "copy" && now.Before(a.copiedUntil))
+				hover := a.hoverHit == hk
+				topCol, botCol := white.Alpha(0.11*alpha), white.Alpha(0.055*alpha)
+				strokeCol := white.Alpha(0.10 * alpha)
+				tc := ui.Hex("#dcdce4")
+				if active {
+					topCol, botCol = mint.Alpha(0.30*alpha), mint.Alpha(0.13*alpha)
+					strokeCol = mint.Alpha(0.45 * alpha)
+					tc = ui.Hex("#eafff8")
+				} else if hover {
+					topCol, botCol = white.Alpha(0.21*alpha), white.Alpha(0.11*alpha)
+					strokeCol = white.Alpha(0.26 * alpha)
+					tc = white
+				}
+				p.FillGradient(br, ui.LinearGradient{
+					Angle: 180,
+					Stops: []ui.GradientStop{
+						{Color: topCol, At: 0},
+						{Color: botCol, At: 1},
+					},
+				}, 8)
+				p.Stroke(br, strokeCol, 8, 1)
+				p.Text(br.X+(bw-tw)/2, br.Y+6, b.label, tbFont, tc.Alpha(alpha))
+				hits = append(hits, agentActionHit{kind: b.kind, source: h.Source, id: h.SessionID, rect: br})
+				bxCur += bw + tbGap
+			}
+			if now.Before(a.toastUntil) && a.toastMsg != "" {
+				tw := measure(p, a.toastMsg, 9.5)
+				if bxCur+tw+4 <= rightEdge {
+					p.Text(rightEdge-tw, tbY+7, a.toastMsg, 9.5, mint.Alpha(alpha))
+				}
+			}
+			y += tbH + 8
+
+			// Inline multi-session switcher list (when toggled open)
+			if a.sessionsMenuOpen == h.Source && len(h.Sessions) > 1 {
+				maxRows := min(4, len(h.Sessions))
+				boxH := float32(maxRows)*22 + 6
+				listBox := rect(x, y+1, innerW, boxH)
+				p.Fill(listBox, white.Alpha(0.04*alpha), 7)
+				p.Stroke(listBox, white.Alpha(0.07*alpha), 7, 1)
+				ry := listBox.Y + 3
+				for i := 0; i < maxRows; i++ {
+					s := h.Sessions[i]
+					rowR := rect(listBox.X+3, ry, listBox.W-6, 20)
+					hk := "select_session|" + s.ID
+					selected := s.ID != "" && s.ID == h.SessionID
+					if selected {
+						p.Fill(rowR, white.Alpha(0.09*alpha), 5)
+					} else if a.hoverHit == hk {
+						p.Fill(rowR, white.Alpha(0.06*alpha), 5)
+					}
+					p.Fill(rect(rowR.X+6, rowR.Y+7, 6, 6), stageColor(s.Stage).Alpha(alpha), 3)
+					rel := formatRelativeTime(s.UpdatedAtMs, now)
+					relW := measure(p, rel, 9.5)
+					p.Text(rowR.X+rowR.W-6-relW, rowR.Y+3.5, rel, 9.5, dim.Alpha(alpha))
+					p.Clip(rect(rowR.X+16, rowR.Y+2, max(0, rowR.W-28-relW), 16), 0, func() {
+						p.Text(rowR.X+16, rowR.Y+3, s.Title, 10, white.Alpha((0.78+0.2*b2f(selected))*alpha))
+					})
+					hits = append(hits, agentActionHit{kind: "select_session", source: h.Source, id: s.ID, rect: rowR})
+					ry += 22
+				}
 			}
 		}
 	})
+	return hits
+}
+
+func b2f(b bool) float32 {
+	if b {
+		return 1
+	}
+	return 0
 }

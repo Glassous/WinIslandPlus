@@ -55,12 +55,13 @@ func boxRegion(r ui.Rect) mygo.Rectangle {
 }
 
 const (
-	rowGap     float32 = 8
-	pillGap    float32 = 8
-	cardWidth  float32 = 348
-	cardHeight float32 = 170
-	dshCardH   float32 = 104
-	edgeMargin float32 = 11
+	rowGap         float32 = 8
+	pillGap        float32 = 8
+	cardWidth      float32 = 348
+	agentCardWidth float32 = 384
+	cardHeight     float32 = 170
+	dshCardH       float32 = 141
+	edgeMargin     float32 = 11
 )
 
 type islandTargets struct {
@@ -238,20 +239,21 @@ func (a *app) computeTargetsMultiSized(cfg config, base, lyricPillW float32, exp
 
 	// Place expanded agent card.
 	if openIdx >= 0 {
-		dx := clampX(center-cardWidth/2, cardWidth)
+		hSrc := sources[openIdx]
+		var pending *pendingApproval
+		if a.bridge != nil && hSrc != nil {
+			pending = a.bridge.pendingFor(hSrc.Source)
+		}
+		showSessions := hSrc != nil && a.sessionsMenuOpen == hSrc.Source
+		aw := agentCardWidth
+		h := agentCardHeightFor(hSrc, pending, showSessions)
+		dx := clampX(center-aw/2, aw)
 		dy := cardY
-		h := dshCardH
-		if sources[openIdx].quotaGroup != "" {
-			h += 21
-		}
-		if sources[openIdx].otherQuota.hasQuota() {
-			h += 21
-		}
 		if bottom {
-			dy = cardY + cardHeight - h
+			dy = max(4, pillY-rowGap-h)
 		}
-		out.agents[openIdx] = rect(dx, dy, cardWidth, h)
-		out.agentRads[openIdx] = 24
+		out.agents[openIdx] = rect(dx, dy, aw, h)
+		out.agentRads[openIdx] = 22
 		out.agentMorphs[openIdx] = 1
 	}
 

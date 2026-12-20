@@ -27,6 +27,11 @@ var agentModes = []string{"状态与用量", "上下文长度", "额度 (5h/周)
 type config struct {
 	DshEnabled, CodexEnabled, AntigravityEnabled, ClaudeEnabled   bool
 	GrokBuildEnabled, WorkBuddyEnabled, TraeEnabled, QoderEnabled bool
+	CodeBuddyEnabled, OpenCodeEnabled, ZCodeEnabled               bool
+	AutoExpandAlerts, NotifyToast, NotifySound, PreferDeepLink    bool
+	HookBridgeEnabled                                             bool
+	NotifyDismissSeconds                                          float64
+	ApprovalTimeoutSeconds                                        float64
 	AgentMode                                                     string
 	PillWidth, AnchorX, AnchorY                                   float64
 	Monitor                                                       int64
@@ -38,26 +43,36 @@ type config struct {
 
 func load() (config, error) {
 	cfg := config{
-		DshEnabled:         true,
-		CodexEnabled:       true,
-		AntigravityEnabled: true,
-		ClaudeEnabled:      true,
-		GrokBuildEnabled:   true,
-		WorkBuddyEnabled:   true,
-		TraeEnabled:        true,
-		QoderEnabled:       true,
-		AgentMode:          agentModes[0],
-		PillWidth:          68,
-		AnchorX:            0.5,
-		Placement:          placements[0],
-		Style:              styles[0],
-		Persistent:         true,
-		PauseCollapse:      true,
-		IdleCollapse:       true,
-		Highlight:          true,
-		Online:             true,
-		IdleSeconds:        8,
-		Offset:             map[string]int{},
+		DshEnabled:             true,
+		CodexEnabled:           true,
+		AntigravityEnabled:     true,
+		ClaudeEnabled:          true,
+		GrokBuildEnabled:       true,
+		WorkBuddyEnabled:       true,
+		CodeBuddyEnabled:       true,
+		TraeEnabled:            true,
+		QoderEnabled:           true,
+		OpenCodeEnabled:        true,
+		ZCodeEnabled:           true,
+		AutoExpandAlerts:       true,
+		NotifyDismissSeconds:   25,
+		NotifyToast:            false,
+		NotifySound:            false,
+		PreferDeepLink:         false,
+		HookBridgeEnabled:      true,
+		ApprovalTimeoutSeconds: 60,
+		AgentMode:              agentModes[0],
+		PillWidth:              68,
+		AnchorX:                0.5,
+		Placement:              placements[0],
+		Style:                  styles[0],
+		Persistent:             true,
+		PauseCollapse:          true,
+		IdleCollapse:           true,
+		Highlight:              true,
+		Online:                 true,
+		IdleSeconds:            8,
+		Offset:                 map[string]int{},
 	}
 	b, e := os.ReadFile(filepath.Join(root, "settings-mygo.json"))
 	if errors.Is(e, os.ErrNotExist) {
@@ -81,6 +96,14 @@ func load() (config, error) {
 	}
 	cfg.PillWidth = min(96, max(60, cfg.PillWidth))
 	cfg.IdleSeconds = min(60, max(2, cfg.IdleSeconds))
+	if cfg.NotifyDismissSeconds <= 0 {
+		cfg.NotifyDismissSeconds = 25
+	}
+	cfg.NotifyDismissSeconds = min(120, max(5, cfg.NotifyDismissSeconds))
+	if cfg.ApprovalTimeoutSeconds <= 0 {
+		cfg.ApprovalTimeoutSeconds = 60
+	}
+	cfg.ApprovalTimeoutSeconds = min(120, max(15, cfg.ApprovalTimeoutSeconds))
 	return cfg, e
 }
 func atomicSave(path string, v any) error {
@@ -201,8 +224,8 @@ func (a *app) openSettings() {
 	}
 	a.settings = mygo.NewWindow(mygo.WindowOptions{
 		Title:          "WinIslandPlus 设置",
-		Width:          464,
-		Height:         690,
+		Width:          492,
+		Height:         740,
 		DisableResize:  true,
 		TitleBarStyle:  mygo.TitleBarHidden,
 		TitleBarHeight: 40,
@@ -248,8 +271,16 @@ func (a *app) save(d *draft) error {
 		harnessChanged = harnessChanged || *agent.enabled(&d.cfg) != *agent.enabled(&a.cfg)
 	}
 	onlineChanged := d.cfg.Online != a.cfg.Online
+	bridgeChanged := d.cfg.HookBridgeEnabled != a.cfg.HookBridgeEnabled
 	a.cfg = d.cfg
 	a.loadErr = nil
+	if bridgeChanged && a.bridge != nil {
+		if a.cfg.HookBridgeEnabled {
+			_ = a.bridge.start()
+		} else {
+			a.bridge.stop()
+		}
+	}
 	if harnessChanged {
 		a.monitorHarness()
 	}
@@ -304,15 +335,25 @@ func (a *app) preferences(c *ui.Context, d *draft) {
 		})
 	}
 	toggle := func(label string, v *bool) { row(label, func() { ui.Switch(c, v) }) }
+	agentToggle := func(source, label string, v *bool) {
+		ui.Row(c).FillWidth().Height(30).AlignItems(ui.Center).Gap(8).Children(func() {
+			if ico := a.agentIcon(source); ico != nil {
+				ui.Image(c, ico).Width(16).Height(16).Radius(4)
+			}
+			ui.Text(c, label).FontSize(13.5).TextColor(textPrimary)
+			ui.Spacer(c)
+			ui.Switch(c, v)
+		})
+	}
 	offset := func(label string, n *int) {
 		row(label, func() {
-			if ui.Button(c, "－").Width(40).Disabled(t.title == "").Clicked() {
+			if ui.Button(c, "-").MinWidth(40).Disabled(t.title == "").Clicked() {
 				*n = max(-5000, *n-100)
 			}
-			if ui.Button(c, fmt.Sprintf("%+d ms", *n)).Width(92).Disabled(t.title == "").Clicked() {
+			if ui.Button(c, fmt.Sprintf("%+d ms", *n)).MinWidth(92).Disabled(t.title == "").Clicked() {
 				*n = 0
 			}
-			if ui.Button(c, "＋").Width(40).Disabled(t.title == "").Clicked() {
+			if ui.Button(c, "+").MinWidth(40).Disabled(t.title == "").Clicked() {
 				*n = min(5000, *n+100)
 			}
 		})
@@ -359,17 +400,93 @@ func (a *app) preferences(c *ui.Context, d *draft) {
 				oldMode := d.cfg.AgentMode
 				card(func() {
 					row("折叠显示", func() { ui.Select(c, &d.cfg.AgentMode, agentModes).Width(160) })
-					toggle("DeepSeek Harness", &d.cfg.DshEnabled)
-					toggle("Codex (ChatGPT Work)", &d.cfg.CodexEnabled)
-					toggle("Antigravity", &d.cfg.AntigravityEnabled)
-					toggle("Claude Code", &d.cfg.ClaudeEnabled)
+					agentToggle(sourceDsh, "DeepSeek Harness", &d.cfg.DshEnabled)
+					agentToggle(sourceCodex, "Codex (ChatGPT Work)", &d.cfg.CodexEnabled)
+					agentToggle(sourceAntigravity, "Antigravity", &d.cfg.AntigravityEnabled)
+					agentToggle(sourceClaude, "Claude Code", &d.cfg.ClaudeEnabled)
 					for _, agent := range desktopAgents {
-						toggle(agent.label, agent.enabled(&d.cfg))
+						agentToggle(agent.id, agent.label, agent.enabled(&d.cfg))
 					}
 				})
 				if oldMode != d.cfg.AgentMode {
 					a.win.Invalidate()
 				}
+
+				section("通知与交互")
+				card(func() {
+					toggle("通知/待确认自动展开", &d.cfg.AutoExpandAlerts)
+					row("自动忽略时长", func() {
+						ui.Slider(c, &d.cfg.NotifyDismissSeconds, 5, 120).Width(120)
+						ui.Text(c, fmt.Sprintf("%.0f 秒", d.cfg.NotifyDismissSeconds)).FontSize(12).TextColor(textSecondary).Width(42)
+					})
+					toggle("Windows 系统通知", &d.cfg.NotifyToast)
+					toggle("轻提示音", &d.cfg.NotifySound)
+					toggle("优先深链直达会话", &d.cfg.PreferDeepLink)
+					toggle("启用实时审批服务", &d.cfg.HookBridgeEnabled)
+					row("审批超时回退", func() {
+						ui.Slider(c, &d.cfg.ApprovalTimeoutSeconds, 15, 120).Width(120)
+						ui.Text(c, fmt.Sprintf("%.0f 秒", d.cfg.ApprovalTimeoutSeconds)).FontSize(12).TextColor(textSecondary).Width(42)
+					})
+					ui.Text(c, "超时或点「原窗口」一律交回原工具确认，绝不自动放行。").FontSize(11).TextColor(textSecondary)
+				})
+
+				section("实时审批联动（可选）")
+				card(func() {
+					for _, ht := range hookTargets() {
+						target := ht
+						installed := isHookInstalled(target)
+						ui.Row(c).FillWidth().Height(34).AlignItems(ui.Center).Gap(8).Children(func() {
+							if ico := a.agentIcon(target.ID); ico != nil {
+								ui.Image(c, ico).Width(18).Height(18).Radius(4)
+							}
+							ui.Column(c).Grow(1).Gap(1).Children(func() {
+								ui.Text(c, target.Label).FontSize(13).TextColor(textPrimary)
+								ui.Text(c, target.Note).FontSize(10.5).TextColor(textSecondary)
+							})
+							status := "未接入"
+							if installed {
+								status = "已接入"
+							}
+							ui.Badge(c, status)
+							btnLbl := "接入"
+							if installed {
+								btnLbl = "卸载"
+							}
+							if ui.Button(c, btnLbl).MinWidth(60).Clicked() {
+								var err error
+								if installed {
+									err = uninstallHookTarget(target)
+								} else {
+									err = installHookTarget(target)
+								}
+								if err != nil {
+									d.warning = target.Label + " 操作失败：" + err.Error()
+								} else {
+									d.warning = ""
+								}
+								a.settings.Invalidate()
+							}
+						})
+					}
+					ui.Text(c, "写入前自动生成 .winisland.bak 备份，卸载时仅移除本程序添加的项。").FontSize(11).TextColor(textSecondary)
+				})
+
+				section("今日统计")
+				card(func() {
+					summary := "暂无数据"
+					if a.stats != nil {
+						summary = a.stats.summaryLine()
+					}
+					ui.Row(c).FillWidth().Height(30).AlignItems(ui.Center).Gap(8).Children(func() {
+						ui.Text(c, summary).FontSize(12.5).TextColor(textPrimary).Grow(1)
+						if ui.Button(c, "清零").MinWidth(60).Clicked() {
+							if a.stats != nil {
+								a.stats.reset()
+							}
+							a.settings.Invalidate()
+						}
+					})
+				})
 
 				section("交互行为")
 				card(func() {

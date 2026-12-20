@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -21,8 +22,11 @@ type desktopAgent struct {
 var desktopAgents = []desktopAgent{
 	{sourceGrok, "Grok Build", "grok-build", []string{"cursor.exe", "grok build.exe", "grokbuild.exe"}, func(c *config) *bool { return &c.GrokBuildEnabled }},
 	{sourceWorkBuddy, "WorkBuddy CN", "workbuddy", []string{"workbuddy-app.exe", "workbuddy.exe"}, func(c *config) *bool { return &c.WorkBuddyEnabled }},
+	{sourceCodeBuddy, "WorkBuddy Code", "codebuddy", []string{"codebuddy cn.exe", "codebuddy.exe", "codebuddycn.exe"}, func(c *config) *bool { return &c.CodeBuddyEnabled }},
 	{sourceTrae, "Trae CN", "trae", []string{"trae cn.exe", "traecn.exe"}, func(c *config) *bool { return &c.TraeEnabled }},
 	{sourceQoder, "Qoder CN", "qoder", []string{"qoder cn.exe", "qoder cn ide.exe", "qodercn.exe"}, func(c *config) *bool { return &c.QoderEnabled }},
+	{sourceOpenCode, "OpenCode", "opencode", []string{"opencode.exe", "opencode desktop.exe"}, func(c *config) *bool { return &c.OpenCodeEnabled }},
+	{sourceZCode, "ZCode", "zcode", []string{"zcode.exe"}, func(c *config) *bool { return &c.ZCodeEnabled }},
 }
 
 func desktopProcess(name string) string {
@@ -35,14 +39,16 @@ func desktopProcess(name string) string {
 }
 
 type desktopSession struct {
-	id        string
-	tail      jsonlTail
-	state     harness
-	seen      map[string]bool
-	sessionID string
-	replyID   string
-	db        string
-	quota     quotaPoller
+	id          string
+	home        string
+	preferredID string
+	tail        jsonlTail
+	state       harness
+	seen        map[string]bool
+	sessionID   string
+	replyID     string
+	db          string
+	quota       quotaPoller
 }
 
 func enabledDesktops(cfg *config) []*desktopSession {
@@ -60,15 +66,25 @@ func (d *desktopSession) scan(home, roaming string, running bool, now time.Time)
 		*d = desktopSession{id: d.id}
 		return
 	}
+	d.home = home
 	var path string
 	switch d.id {
 	case sourceGrok:
 		d.db = filepath.Join(roaming, "Cursor", "User", "globalStorage", "state.vscdb")
 		d.state = grokSession(home, d.db, now)
 		return
+	case sourceOpenCode:
+		d.state = openCodeSession(home, d.preferredID, now)
+		return
+	case sourceZCode:
+		d.state = zcodeSession(home, d.preferredID, now)
+		return
 	case sourceWorkBuddy:
 		path, _ = latestProjectSession(filepath.Join(home, ".workbuddy", "projects"))
 		d.db = filepath.Join(home, ".workbuddy", "workbuddy.db")
+	case sourceCodeBuddy:
+		path, _ = latestProjectSession(filepath.Join(home, ".codebuddy", "projects"))
+		d.db = filepath.Join(home, ".codebuddy", "codebuddy.db")
 	case sourceQoder:
 		path, _ = latestProjectSession(filepath.Join(home, ".qoder-cn", "projects"))
 	case sourceTrae:
@@ -79,8 +95,12 @@ func (d *desktopSession) scan(home, roaming string, running bool, now time.Time)
 			return
 		}
 	}
-	d.state = harness{Source: d.id, Stage: "idle"}
-	d.sessionID, d.replyID = "", ""
+	id := ""
+	if path != "" && (d.id == sourceWorkBuddy || d.id == sourceCodeBuddy || d.id == sourceQoder) {
+		id = strings.TrimSuffix(filepath.Base(path), ".jsonl")
+	}
+	d.state = harness{Source: d.id, Stage: "idle", SessionID: id}
+	d.sessionID, d.replyID = id, ""
 	d.seen = make(map[string]bool)
 	var limit int64
 	if d.id == sourceTrae {
@@ -89,20 +109,104 @@ func (d *desktopSession) scan(home, roaming string, running bool, now time.Time)
 	d.tail.reset(path, limit)
 }
 
+func qoderTaskProgress(home, sessionID string) (done, total int) {
+	if home == "" || sessionID == "" {
+		return 0, 0
+	}
+	dir := filepath.Join(home, ".qoder-cn", "tasks", sessionID)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, 0
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") || strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		var task struct {
+			Status string `json:"status"`
+		}
+		if readJSON(filepath.Join(dir, e.Name()), 32<<10, &task) {
+			total++
+			if strings.EqualFold(task.Status, "completed") || strings.EqualFold(task.Status, "done") {
+				done++
+			}
+		}
+	}
+	return done, total
+}
+
 func (d *desktopSession) snapshot(ctx context.Context, now time.Time) harness {
 	switch d.id {
 	case sourceWorkBuddy:
 		if d.tail.pump(d.workBuddyEvent) {
-			// The session log contains token counts, the local usage table
-			// supplies the context limit for that same session.
 			id := strings.TrimSuffix(filepath.Base(d.tail.path), ".jsonl")
-			row := sqliteText(d.db, `SELECT size FROM session_usage WHERE session_id=?`, id)
-			if limit, err := strconv.ParseInt(row, 10, 64); err == nil && limit > 0 {
-				d.state.ContextWindow = limit
+			d.state.SessionID = id
+			row := sqliteQuery(d.db, `SELECT used, size FROM session_usage WHERE session_id=?`, 1, id)
+			if len(row) > 0 && len(row[0]) >= 2 {
+				if used, err := strconv.ParseInt(row[0][0], 10, 64); err == nil && used > 0 && d.state.ContextUsed == 0 {
+					d.state.ContextUsed = used
+				}
+				if limit, err := strconv.ParseInt(row[0][1], 10, 64); err == nil && limit > 0 {
+					d.state.ContextWindow = limit
+				}
+			}
+			meta := sqliteQuery(d.db, `SELECT COALESCE(custom_title, title, ''), COALESCE(cwd,''), COALESCE(permission_mode,''), COALESCE(thought_level,'') FROM sessions WHERE id=?`, 1, id)
+			if len(meta) > 0 && len(meta[0]) >= 4 {
+				if meta[0][0] != "" && d.state.SessionTitle == "" {
+					d.state.SessionTitle = sanitizeSummary(meta[0][0], 48)
+				}
+				if meta[0][1] != "" && d.state.Cwd == "" {
+					d.state.Cwd = meta[0][1]
+				}
+				if meta[0][2] != "" {
+					d.state.PermissionMode = meta[0][2]
+				}
+				if meta[0][3] != "" {
+					d.state.ReasoningEffort = meta[0][3]
+				}
+			}
+			if autoCnt, err := strconv.Atoi(sqliteText(d.db, `SELECT COUNT(*) FROM automation_runtime_state WHERE running=1`)); err == nil {
+				d.state.BackgroundTasks = autoCnt
 			}
 		}
+	case sourceCodeBuddy:
+		d.tail.pump(d.workBuddyEvent)
+		id := strings.TrimSuffix(filepath.Base(d.tail.path), ".jsonl")
+		if id != "" && id != "." {
+			d.state.SessionID = id
+		}
+		meta := sqliteQuery(d.db, `SELECT id, COALESCE(custom_title, title, ''), COALESCE(display_cwd, workspace, ''), COALESCE(status,''), COALESCE(last_message_at, 0) FROM conversations WHERE id=? OR runtime_session_id=? ORDER BY last_message_at DESC LIMIT 1`, 1, d.state.SessionID, d.state.SessionID)
+		if len(meta) == 0 {
+			meta = sqliteQuery(d.db, `SELECT id, COALESCE(custom_title, title, ''), COALESCE(display_cwd, workspace, ''), COALESCE(status,''), COALESCE(last_message_at, 0) FROM conversations WHERE deleted_at IS NULL AND archived_at IS NULL ORDER BY last_message_at DESC LIMIT 1`, 1)
+		}
+		if len(meta) > 0 && len(meta[0]) >= 5 {
+			if d.state.SessionID == "" {
+				d.state.SessionID = meta[0][0]
+			}
+			if meta[0][1] != "" && d.state.SessionTitle == "" {
+				d.state.SessionTitle = sanitizeSummary(meta[0][1], 48)
+			}
+			if meta[0][2] != "" && d.state.Cwd == "" {
+				d.state.Cwd = meta[0][2]
+			}
+			if ts, err := strconv.ParseInt(meta[0][4], 10, 64); err == nil && ts > d.state.UpdatedAtMs {
+				d.state.UpdatedAtMs = ts
+			}
+		}
+		revCnt, _ := strconv.Atoi(sqliteText(d.db, `SELECT COUNT(*) FROM file_change_reviews WHERE conversation_id=?`, d.state.SessionID))
+		secCnt, _ := strconv.Atoi(sqliteText(d.db, `SELECT COUNT(*) FROM security_cards WHERE conversation_id=?`, d.state.SessionID))
+		if revCnt+secCnt > 0 && d.state.PendingSummary == "" {
+			d.state.PendingSummary = fmt.Sprintf("待审改动 %d · 安全提示 %d", revCnt, secCnt)
+		}
 	case sourceQoder:
-		d.tail.pump(d.qoderEvent)
+		if d.tail.pump(d.qoderEvent) {
+			id := d.state.SessionID
+			if id == "" && d.tail.path != "" {
+				id = strings.TrimSuffix(filepath.Base(d.tail.path), ".jsonl")
+				d.state.SessionID = id
+			}
+			d.state.TodoDone, d.state.TodoTotal = qoderTaskProgress(d.home, id)
+		}
 	case sourceTrae:
 		d.tail.pump(d.traeEvent)
 	case sourceGrok:
@@ -111,6 +215,8 @@ func (d *desktopSession) snapshot(ctx context.Context, now time.Time) harness {
 		q := d.quota.poll(ctx, now, d.db, 2*time.Minute, fetchGrokQuota)
 		d.state.periodUsage = q.period
 		d.state.quotaWindows = q.quotaWindows
+	case sourceOpenCode, sourceZCode:
+		// State already refreshed in scan() via read-only SQLite.
 	}
 	return snapshotHarness(d.state, d.tail.mtime, now)
 }
@@ -153,9 +259,12 @@ type desktopUsage struct {
 
 func (d *desktopSession) workBuddyEvent(line []byte) {
 	var e struct {
-		ID, Type, Role, Name     string
-		Timestamp, ContextTokens int64
-		ProviderData             struct {
+		ID, Type, Role, Name, Cwd, SessionID string
+		AITitle                              string `json:"aiTitle"`
+		StopReason                           string `json:"stopReason"`
+		Timestamp, ContextTokens             int64
+		ContextWindow                        int64
+		ProviderData                         struct {
 			Model, MessageID string
 			RawUsage         struct{ Credit *float64 }
 			Usage            struct{ InputTokens, OutputTokens int64 }
@@ -166,10 +275,27 @@ func (d *desktopSession) workBuddyEvent(line []byte) {
 		return
 	}
 	h := &d.state
+	if e.Cwd != "" {
+		h.Cwd = e.Cwd
+	}
+	if e.SessionID != "" {
+		h.SessionID = e.SessionID
+	}
 	switch e.Type {
+	case "ai-title":
+		if e.AITitle != "" {
+			h.SessionTitle = sanitizeSummary(e.AITitle, 48)
+		}
+		return
+	case "session-meta":
+		if e.ContextWindow > 0 {
+			h.ContextWindow = e.ContextWindow
+		}
+		return
 	case "message":
 		if e.Role == "user" {
 			h.Stage = "thinking"
+			h.Turns++
 		} else if e.Role == "assistant" {
 			h.Stage = "done"
 		} else {
@@ -179,8 +305,17 @@ func (d *desktopSession) workBuddyEvent(line []byte) {
 		h.Stage = "thinking"
 	case "function_call":
 		h.Stage, h.Tool = "tool", e.Name
+		h.Steps++
 	case "acp-terminal-state":
-		h.Stage = "done"
+		if strings.EqualFold(e.StopReason, "error") || strings.EqualFold(e.StopReason, "failed") {
+			h.Stage = "error"
+			h.LastError = sanitizeSummary(e.StopReason, 40)
+		} else {
+			h.Stage = "done"
+			if e.StopReason != "" && e.StopReason != "end_turn" {
+				h.StageLabel = sanitizeSummary(e.StopReason, 16)
+			}
+		}
 	case "context-usage":
 		if e.ContextTokens > 0 {
 			h.ContextUsed = e.ContextTokens
@@ -218,11 +353,14 @@ func (d *desktopSession) workBuddyEvent(line []byte) {
 
 func (d *desktopSession) qoderEvent(line []byte) {
 	var e struct {
-		Type, UUID, Model string
-		Timestamp         json.RawMessage
-		ContextWindow     int64
-		IsSidechain       bool
-		Message           struct {
+		Type, Subtype, UUID, Model       string
+		SessionID, Cwd, GitBranch        string
+		CustomTitle, ReasoningEffort     string
+		PermissionMode                   string
+		Timestamp                        json.RawMessage
+		ContextWindow                    int64
+		IsSidechain                      bool
+		Message                          struct {
 			Model   string
 			Stop    string `json:"stop_reason"`
 			Usage   *desktopUsage
@@ -233,7 +371,24 @@ func (d *desktopSession) qoderEvent(line []byte) {
 		return
 	}
 	h := &d.state
+	if e.SessionID != "" {
+		h.SessionID = e.SessionID
+	}
+	if e.Cwd != "" {
+		h.Cwd = e.Cwd
+	}
+	if e.GitBranch != "" {
+		h.GitBranch = e.GitBranch
+	}
+	if e.PermissionMode != "" {
+		h.PermissionMode = e.PermissionMode
+	}
 	switch e.Type {
+	case "custom-title":
+		if e.CustomTitle != "" {
+			h.SessionTitle = sanitizeSummary(e.CustomTitle, 48)
+		}
+		return
 	case "runtime-config":
 		if e.Model != "" {
 			h.Model = e.Model
@@ -241,9 +396,20 @@ func (d *desktopSession) qoderEvent(line []byte) {
 		if e.ContextWindow > 0 {
 			h.ContextWindow = e.ContextWindow
 		}
+		if e.ReasoningEffort != "" {
+			h.ReasoningEffort = e.ReasoningEffort
+		}
+		return
+	case "system":
+		if e.Subtype == "compact_boundary" {
+			h.Stage = "compacting"
+			h.CompactCount++
+			break
+		}
 		return
 	case "user":
 		h.Stage = "thinking"
+		h.Turns++
 	case "assistant":
 		if e.Message.Model == "<synthetic>" {
 			h.Stage = "done"
@@ -260,11 +426,18 @@ func (d *desktopSession) qoderEvent(line []byte) {
 		default:
 			h.Stage = "thinking"
 		}
-		var parts []struct{ Type, Name string }
+		var parts []struct {
+			Type  string
+			Name  string
+			Input map[string]any
+		}
 		if json.Unmarshal(e.Message.Content, &parts) == nil {
 			for _, part := range parts {
 				if part.Type == "tool_use" {
 					h.Stage, h.Tool = "tool", part.Name
+					if sum := summarizeToolInput(part.Name, part.Input); sum != part.Name {
+						h.PendingSummary = sum
+					}
 				}
 			}
 		}
@@ -277,6 +450,7 @@ func (d *desktopSession) qoderEvent(line []byte) {
 				h.InputTokens += u.Input + u.CacheWrite
 				h.CacheReadTokens += u.Cached
 				h.OutputTokens += u.Output
+				h.Steps++
 				d.addCredits(u.Credits)
 				if ratio := u.ContextRatio; ratio != nil && *ratio >= 0 && *ratio <= 1 {
 					pct := *ratio * 100
@@ -321,11 +495,12 @@ func (d *desktopSession) traeEvent(line []byte) {
 		return
 	}
 	prefix := string(line[:i])
-	if !strings.Contains(prefix, "[stream-diagnostics]") && !strings.Contains(prefix, "cn_session_usage_tail") {
+	if !strings.Contains(prefix, "[stream-diagnostics]") && !strings.Contains(prefix, "cn_session_usage_tail") && !strings.Contains(prefix, "[SessionStatusTrace]") {
 		return
 	}
 	var e struct {
 		SessionID, ToolCallName, AgentMessageID string
+		Status, WorkspacePath                   string
 		Options                                 struct{ RequestTracking struct{ Model string } }
 		Session                                 string `json:"session_id"`
 		AgentMessage                            string `json:"agent_message_id"`
@@ -335,23 +510,47 @@ func (d *desktopSession) traeEvent(line []byte) {
 		return
 	}
 	h := &d.state
+	if e.WorkspacePath != "" {
+		h.Cwd = e.WorkspacePath
+	}
 	switch {
 	case strings.Contains(prefix, "startStream entry"):
 		d.sessionID, d.replyID = e.SessionID, ""
-		*h = harness{Source: sourceTrae, Stage: "thinking", Model: e.Options.RequestTracking.Model}
+		*h = harness{Source: sourceTrae, Stage: "thinking", Model: e.Options.RequestTracking.Model, SessionID: e.SessionID, Cwd: h.Cwd}
 		d.seen = nil
 	case strings.Contains(prefix, "plan item first observed"):
 		if e.ToolCallName == "" {
 			h.Stage = "thinking"
 		} else {
 			h.Stage, h.Tool = "tool", e.ToolCallName
+			h.Steps++
 		}
-	case strings.Contains(prefix, "done received"):
-		if d.sessionID != "" && e.SessionID != d.sessionID {
+	case strings.Contains(prefix, "done received"), strings.Contains(prefix, "finalizeStream completed"):
+		if d.sessionID != "" && e.SessionID != "" && e.SessionID != d.sessionID {
 			return
 		}
-		d.sessionID, d.replyID = e.SessionID, e.AgentMessageID
+		if e.SessionID != "" {
+			d.sessionID = e.SessionID
+			h.SessionID = e.SessionID
+		}
+		if e.AgentMessageID != "" {
+			d.replyID = e.AgentMessageID
+		}
 		h.Stage = "done"
+	case strings.Contains(prefix, "SessionStatusTrace"):
+		switch strings.ToLower(e.Status) {
+		case "error", "failed":
+			h.Stage = "error"
+			h.LastError = "流响应异常"
+		case "generating", "streaming", "running":
+			if h.Stage != "tool" {
+				h.Stage = "thinking"
+			}
+		case "completed", "done", "idle":
+			if h.Stage == "thinking" {
+				h.Stage = "done"
+			}
+		}
 	case strings.Contains(prefix, "cn_session_usage_tail"):
 		if e.Session == "" || e.Session != d.sessionID || e.AgentMessage == "" || e.AgentMessage != d.replyID || e.Usage == "" {
 			return

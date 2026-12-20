@@ -18,21 +18,23 @@ func TestDesktopRegistry(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg, err := load()
-	if err != nil || len(enabledDesktops(&cfg)) != 4 || cfg.ClaudeEnabled {
+	if err != nil || len(enabledDesktops(&cfg)) != 7 || cfg.ClaudeEnabled {
 		t.Fatalf("legacy settings: %+v, %v", cfg, err)
 	}
 	for _, tc := range []struct{ name, id, label string }{
 		{"Cursor.exe", sourceGrok, "Grok Build"}, {"Grok Build.exe", sourceGrok, "Grok Build"},
 		{"WorkBuddy-app.exe", sourceWorkBuddy, "WorkBuddy CN"},
+		{"CodeBuddy CN.exe", sourceCodeBuddy, "WorkBuddy Code"}, {"CodeBuddy.exe", sourceCodeBuddy, "WorkBuddy Code"},
 		{"Trae CN.exe", sourceTrae, "Trae CN"}, {"Qoder CN.exe", sourceQoder, "Qoder CN"},
 		{"Qoder CN IDE.exe", sourceQoder, "Qoder CN"},
+		{"OpenCode.exe", sourceOpenCode, "OpenCode"}, {"ZCode.exe", sourceZCode, "ZCode"},
 	} {
 		h := harness{Source: desktopProcess(tc.name)}
 		if h.Source != tc.id || h.sourceLabel() != tc.label {
 			t.Errorf("wrong identity %s: %s", tc.name, h.sourceLabel())
 		}
 	}
-	for _, name := range []string{"Trae.exe", "Qoder.exe", "CodeBuddy CN.exe", "WorkBuddyUpdateService.exe"} {
+	for _, name := range []string{"Trae.exe", "Qoder.exe", "WorkBuddyUpdateService.exe"} {
 		if desktopProcess(name) != "" {
 			t.Errorf("unrelated process %s", name)
 		}

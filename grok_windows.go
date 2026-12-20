@@ -13,6 +13,7 @@ import (
 
 func parseGrokComposer(raw string) harness {
 	var v struct {
+		Name, Title                                         string
 		LastUpdatedAt, ContextTokensUsed, ContextTokenLimit int64
 		ContextUsagePercent                                 *float64
 		Status                                              string
@@ -24,6 +25,11 @@ func parseGrokComposer(raw string) harness {
 		return h
 	}
 	h.Model = v.ModelConfig.ModelName
+	if v.Name != "" {
+		h.SessionTitle = sanitizeSummary(v.Name, 48)
+	} else if v.Title != "" {
+		h.SessionTitle = sanitizeSummary(v.Title, 48)
+	}
 	h.UpdatedAtMs = v.LastUpdatedAt
 	h.ContextUsed, h.ContextWindow = v.ContextTokensUsed, v.ContextTokenLimit
 	h.contextPercent = v.ContextUsagePercent
@@ -32,6 +38,8 @@ func parseGrokComposer(raw string) harness {
 		h.Stage = "thinking"
 	case "completed", "aborted", "cancelled":
 		h.Stage = "done"
+	case "error", "failed":
+		h.Stage = "error"
 	}
 	if v.HasBlockingPendingActions {
 		h.Stage = "waiting"
@@ -50,9 +58,17 @@ func grokSession(home, db string, now time.Time) harness {
 	dir := filepath.Join(home, ".grok", "agent-host-daemon")
 	var pulse struct {
 		SavedAtMs           int64
+		Sessions            int
 		TurnRunningSessions int
+		SubagentSessions    int
 	}
 	readJSON(filepath.Join(dir, "lifecycle", "last-memory.json"), 32<<10, &pulse)
+	if pulse.Sessions > 0 {
+		h.ActiveCount = pulse.Sessions
+	}
+	if pulse.SubagentSessions > 0 {
+		h.SubagentCount = pulse.SubagentSessions
+	}
 	// New Build sessions live outside the older Cursor composer table.
 	entries, _ := os.ReadDir(filepath.Join(dir, "sessions"))
 	latestUpdate := time.Time{}
@@ -72,10 +88,19 @@ func grokSession(home, db string, now time.Time) harness {
 		var listing struct {
 			UpdatedAtMs int64
 			IsArchived  bool
+			Title       string
 		}
 		raw := sqliteText(path, `SELECT value FROM ItemTable WHERE key='agentHost:listingProjection'`)
 		if json.Unmarshal([]byte(raw), &listing) == nil && !listing.IsArchived && listing.UpdatedAtMs > h.UpdatedAtMs {
-			h = harness{Source: sourceGrok, PlanType: h.PlanType, Stage: "done", UpdatedAtMs: listing.UpdatedAtMs}
+			h = harness{
+				Source:        sourceGrok,
+				PlanType:      h.PlanType,
+				Stage:         "done",
+				UpdatedAtMs:   listing.UpdatedAtMs,
+				SessionTitle:  sanitizeSummary(listing.Title, 48),
+				ActiveCount:   h.ActiveCount,
+				SubagentCount: h.SubagentCount,
+			}
 		}
 	}
 	if age := now.UnixMilli() - pulse.SavedAtMs; age >= 0 && age < 60000 && pulse.TurnRunningSessions > 0 {

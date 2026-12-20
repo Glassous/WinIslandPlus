@@ -91,7 +91,7 @@ func TestNeedsLyricsLookup(t *testing.T) {
 }
 
 func TestStageColorDistinct(t *testing.T) {
-	stages := []string{"idle", "thinking", "tool", "waiting", "done"}
+	stages := []string{"idle", "thinking", "tool", "waiting", "done", "error", "retrying", "compacting"}
 	seen := make(map[string]string)
 	for _, s := range stages {
 		c := stageColor(s)
