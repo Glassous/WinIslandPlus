@@ -1,25 +1,16 @@
-<#
-.SYNOPSIS
-    Start the development build (Vite dev server + Tauri window with hot reload).
-
-.EXAMPLE
-    powershell -ExecutionPolicy Bypass -File scripts\run-dev.ps1
-#>
 [CmdletBinding()]
-param()
-
+param([switch]$Settings, [switch]$Check)
 $ErrorActionPreference = 'Stop'
-$root = Split-Path -Parent $PSCommandPath | Split-Path -Parent
-
-Push-Location $root
+Push-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
 try {
-    if (-not (Test-Path (Join-Path $root 'node_modules'))) {
-        Write-Host 'Installing frontend dependencies...'
-        pnpm install
-    }
-
-    pnpm tauri dev
-}
-finally {
+    $flags = @()
+    if ($Settings) { $flags += '--settings' }
+    if ($Check) { $flags += '--check' }
+    New-Item -ItemType Directory -Path '.\release' -Force | Out-Null
+    go build -o .\release\WinIslandPlus-dev.exe .
+    if ($LASTEXITCODE) { throw 'Build failed.' }
+    & .\release\WinIslandPlus-dev.exe @flags
+    if ($LASTEXITCODE) { throw 'WinIslandPlus exited with an error.' }
+} finally {
     Pop-Location
 }

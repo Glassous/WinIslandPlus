@@ -1,67 +1,25 @@
-<#
-.SYNOPSIS
-    Install the built app into %LOCALAPPDATA%\Programs\WinIslandPlus without admin rights.
-
-.DESCRIPTION
-    Copies the executable produced by `pnpm tauri build`, creates a Start Menu shortcut,
-    optionally registers autostart (HKCU Run) and launches the app.
-
-.EXAMPLE
-    powershell -ExecutionPolicy Bypass -File scripts\install.ps1
-    powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -AutoStart
-#>
 [CmdletBinding()]
-param(
-    [switch]$AutoStart,
-    [switch]$NoLaunch
-)
-
+param([switch]$AutoStart, [switch]$NoLaunch)
 $ErrorActionPreference = 'Stop'
-$root = Split-Path -Parent $PSCommandPath | Split-Path -Parent
-
-$source = Join-Path $root 'src-tauri\target\release\win-island-plus.exe'
-if (-not (Test-Path $source)) {
-    $source = Join-Path $root 'src-tauri\target\debug\win-island-plus.exe'
+$source = Join-Path (Split-Path -Parent $PSScriptRoot) 'release\WinIslandPlus-MyGo.exe'
+if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw 'Run scripts\build-release.ps1 first.' }
+$dir = Join-Path $env:LOCALAPPDATA 'Programs\WinIslandPlus'
+$exe = Join-Path $dir 'WinIslandPlus.exe'
+if (Get-Process -Name WinIslandPlus,WinIslandPlus-MyGo -ErrorAction SilentlyContinue | Where-Object { $_.Path -in @($exe, $source) }) {
+    throw 'Exit WinIslandPlus from its tray menu before installing.'
 }
-if (-not (Test-Path $source)) {
-    throw "Build the app first: powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1"
-}
-
-$targetDir = Join-Path $env:LOCALAPPDATA 'Programs\WinIslandPlus'
-$targetExe = Join-Path $targetDir 'WinIslandPlus.exe'
-
-Get-Process -Name 'win-island-plus' -ErrorAction SilentlyContinue | Stop-Process -Force
-Start-Sleep -Milliseconds 400
-
-if (-not (Test-Path $targetDir)) {
-    New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
-}
-
-Copy-Item $source $targetExe -Force
-Write-Host "Installed: $targetExe"
-
-# Start Menu shortcut
-$startMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
-$shortcutPath = Join-Path $startMenu 'WinIslandPlus.lnk'
+New-Item -Path $dir -ItemType Directory -Force | Out-Null
+Copy-Item -LiteralPath $source -Destination $exe -Force
 $shell = New-Object -ComObject WScript.Shell
-$shortcut = $shell.CreateShortcut($shortcutPath)
-$shortcut.TargetPath = $targetExe
-$shortcut.WorkingDirectory = $targetDir
-$shortcut.Description = 'Windows 11 Dynamic Island'
-$shortcut.Save()
-Write-Host "Shortcut: $shortcutPath"
-
-# Optional autostart
-$runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-if ($AutoStart) {
-    Set-ItemProperty -Path $runKey -Name 'WinIslandPlus' -Value "`"$targetExe`" --autostart"
-    Write-Host 'Autostart: enabled'
+$link = $shell.CreateShortcut((Join-Path ([Environment]::GetFolderPath('Programs')) 'WinIslandPlus.lnk'))
+$link.TargetPath = $exe
+$link.WorkingDirectory = $dir
+$link.Save()
+$run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$existing = (Get-ItemProperty -LiteralPath $run -Name WinIslandPlus -ErrorAction SilentlyContinue).WinIslandPlus
+if ($AutoStart -or $existing -eq ('"' + $source + '" --autostart')) {
+    if (!(Test-Path -LiteralPath $run)) { New-Item -Path $run | Out-Null }
+    Set-ItemProperty -LiteralPath $run -Name WinIslandPlus -Value ('"' + $exe + '" --autostart')
 }
-else {
-    Write-Host 'Autostart: unchanged (use -AutoStart to enable, or toggle it in settings)'
-}
-
-if (-not $NoLaunch) {
-    Start-Process -FilePath $targetExe
-    Write-Host 'Launched.'
-}
+if (!$NoLaunch) { Start-Process -FilePath $exe -WindowStyle Hidden }
+Write-Output $exe

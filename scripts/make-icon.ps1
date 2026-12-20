@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
-    生成应用图标源文件（1024×1024 PNG），再交给 `pnpm tauri icon` 派生全套尺寸。
+    生成应用图标源文件（1024×1024 PNG），用于制作安装和托盘图标。
 
 .DESCRIPTION
     图案与托盘图标一致：深色胶囊 + 半透明白描边 + 绿色状态点。
-    不提交任何二进制资源，图标始终由脚本重新生成。
+    运行时嵌入 assets/icon.png 和 assets/icon.ico。
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File scripts\make-icon.ps1

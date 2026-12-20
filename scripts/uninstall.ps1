@@ -1,48 +1,22 @@
-<#
-.SYNOPSIS
-    Remove the app installed by install.ps1 (keeps settings and logs by default).
-
-.EXAMPLE
-    powershell -ExecutionPolicy Bypass -File scripts\uninstall.ps1
-    powershell -ExecutionPolicy Bypass -File scripts\uninstall.ps1 -RemoveSettings
-#>
 [CmdletBinding()]
-param(
-    [switch]$RemoveSettings
-)
-
+param([switch]$RemoveSettings)
 $ErrorActionPreference = 'Stop'
-
-Get-Process -Name 'win-island-plus' -ErrorAction SilentlyContinue | Stop-Process -Force
-Start-Sleep -Milliseconds 400
-
-$targetDir = Join-Path $env:LOCALAPPDATA 'Programs\WinIslandPlus'
-if (Test-Path $targetDir) {
-    Remove-Item $targetDir -Recurse -Force
-    Write-Host "Removed: $targetDir"
+$exe = Join-Path $env:LOCALAPPDATA 'Programs\WinIslandPlus\WinIslandPlus.exe'
+if (Get-Process -Name WinIslandPlus -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe }) {
+    throw 'Exit WinIslandPlus from its tray menu before uninstalling.'
 }
-
-$shortcutPath = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\WinIslandPlus.lnk'
-if (Test-Path $shortcutPath) {
-    Remove-Item $shortcutPath -Force
-    Write-Host "Removed shortcut"
+if (Test-Path -LiteralPath $exe -PathType Leaf) { Remove-Item -LiteralPath $exe }
+$path = Join-Path ([Environment]::GetFolderPath('Programs')) 'WinIslandPlus.lnk'
+$shell = New-Object -ComObject WScript.Shell
+if ((Test-Path -LiteralPath $path) -and $shell.CreateShortcut($path).TargetPath -eq $exe) {
+    Remove-Item -LiteralPath $path
 }
-
-$runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-if (Get-ItemProperty -Path $runKey -Name 'WinIslandPlus' -ErrorAction SilentlyContinue) {
-    Remove-ItemProperty -Path $runKey -Name 'WinIslandPlus'
-    Write-Host 'Autostart: removed'
+$run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$existing = (Get-ItemProperty -LiteralPath $run -Name WinIslandPlus -ErrorAction SilentlyContinue).WinIslandPlus
+if ($existing -eq ('"' + $exe + '" --autostart')) {
+    Remove-ItemProperty -LiteralPath $run -Name WinIslandPlus
 }
-
 if ($RemoveSettings) {
-    $dataDir = Join-Path $env:LOCALAPPDATA 'WinIslandPlus'
-    if (Test-Path $dataDir) {
-        Remove-Item $dataDir -Recurse -Force
-        Write-Host "Removed data: $dataDir"
-    }
+    $path = Join-Path $env:LOCALAPPDATA 'WinIslandPlus\settings-mygo.json'
+    if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path }
 }
-else {
-    Write-Host "Settings kept at $env:LOCALAPPDATA\WinIslandPlus (use -RemoveSettings to delete)"
-}
-
-Write-Host 'Uninstall done.'

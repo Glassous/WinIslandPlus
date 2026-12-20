@@ -1,63 +1,28 @@
-<#
-.SYNOPSIS
-    Build the app and the NSIS installer, then copy the artifacts into .\release.
-
-.DESCRIPTION
-    Version comes from src-tauri/tauri.conf.json (and Cargo.toml) - bump it there.
-
-.EXAMPLE
-    powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
-    powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1 -DevBuild
-#>
 [CmdletBinding()]
-param(
-    [switch]$DevBuild,
-    [switch]$NoBundle
-)
+param([switch]$RefreshIcon)
 
 $ErrorActionPreference = 'Stop'
-$root = Split-Path -Parent $PSCommandPath | Split-Path -Parent
-$release = Join-Path $root 'release'
-$profile = if ($DevBuild) { 'debug' } else { 'release' }
-
-Push-Location $root
+$root = Split-Path -Parent $PSScriptRoot
+$previous = $env:CGO_ENABLED
+Push-Location -LiteralPath $root
 try {
-    if (-not (Test-Path (Join-Path $root 'node_modules'))) {
-        Write-Host 'Installing frontend dependencies...'
-        pnpm install
+    $env:CGO_ENABLED = '0'
+    if ((go env GOOS) -ne 'windows' -or (go env GOARCH) -ne 'amd64') {
+        throw 'This release script targets Windows x64.'
     }
-
-    $arguments = @('tauri', 'build')
-    if ($DevBuild) { $arguments += '--debug' }
-    if ($NoBundle) { $arguments += '--no-bundle' }
-
-    Write-Host ("Building: pnpm " + ($arguments -join ' '))
-    & pnpm @arguments
-    if ($LASTEXITCODE -ne 0) {
-        throw "tauri build failed with exit code $LASTEXITCODE"
+    if ($RefreshIcon -or !(Test-Path -LiteralPath '.\icon_windows_amd64.syso')) {
+        go run github.com/akavel/rsrc@v0.10.2 -arch amd64 -ico assets/icon.ico -o icon_windows_amd64.syso
+        if ($LASTEXITCODE) { throw 'Resource generation failed.' }
     }
-
-    if (-not (Test-Path $release)) {
-        New-Item -ItemType Directory -Path $release -Force | Out-Null
-    }
-
-    $exe = Join-Path $root "src-tauri\target\$profile\win-island-plus.exe"
-    if (Test-Path $exe) {
-        Copy-Item $exe (Join-Path $release 'win-island-plus.exe') -Force
-        Write-Host "Copied: release\win-island-plus.exe"
-    }
-
-    $bundle = Join-Path $root "src-tauri\target\$profile\bundle\nsis"
-    if (Test-Path $bundle) {
-        Get-ChildItem $bundle -Filter '*.exe' | ForEach-Object {
-            Copy-Item $_.FullName (Join-Path $release $_.Name) -Force
-            Write-Host "Copied: release\$($_.Name)"
-        }
-    }
-
-    Write-Host ''
-    Write-Host "Done. Artifacts in: $release"
-}
-finally {
+    go test ./...
+    if ($LASTEXITCODE) { throw 'Tests failed.' }
+    go vet ./...
+    if ($LASTEXITCODE) { throw 'Go vet failed.' }
+    New-Item -Path '.\release' -ItemType Directory -Force | Out-Null
+    go build -trimpath -ldflags '-s -w -H windowsgui' -o .\release\WinIslandPlus-MyGo.exe .
+    if ($LASTEXITCODE) { throw 'Build failed. Close the running portable copy before rebuilding.' }
+    Get-Item -LiteralPath '.\release\WinIslandPlus-MyGo.exe'
+} finally {
+    $env:CGO_ENABLED = $previous
     Pop-Location
 }
