@@ -306,7 +306,6 @@ func (a *app) preferences(c *ui.Context, d *draft) {
 	footerBg := ui.Hex("#f6f6f6")
 	textPrimary := ui.Hex("#1b1b1b")
 	textSecondary := ui.RGBA(0, 0, 0, 0.61)
-	badgeBg := ui.RGBA(0, 0, 0, 0.06)
 	warnColor := ui.Hex("#b45309")
 	if dark {
 		pageBg = ui.Hex("#202020")
@@ -315,7 +314,6 @@ func (a *app) preferences(c *ui.Context, d *draft) {
 		footerBg = ui.Hex("#272727")
 		textPrimary = ui.Hex("#ffffff")
 		textSecondary = ui.RGBA(255, 255, 255, 0.72)
-		badgeBg = ui.RGBA(255, 255, 255, 0.09)
 		warnColor = ui.Hex("#fbbf24")
 	}
 
@@ -369,9 +367,6 @@ func (a *app) preferences(c *ui.Context, d *draft) {
 				ui.Image(c, a.logo).Width(18).Height(18).Radius(4)
 			}
 			ui.Text(c, "WinIslandPlus 设置").FontSize(13).Bold().TextColor(textPrimary)
-			ui.Row(c).Background(badgeBg).Radius(4).Padding(2, 6).Children(func() {
-				ui.Text(c, "MyGo").FontSize(10.5).TextColor(textSecondary)
-			})
 			ui.Spacer(c)
 			ui.Text(c, "打开时可拖动灵动岛").FontSize(11).TextColor(textSecondary)
 		})

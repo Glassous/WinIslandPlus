@@ -19,7 +19,7 @@ import (
 
 const (
 	appName       = "WinIslandPlus"
-	appVersion    = "1.2.1"
+	appVersion    = "2.0.0"
 	appPublisher  = "Glassous"
 	appExeName    = "WinIslandPlus.exe"
 	uninstExeName = "Uninstall.exe"
