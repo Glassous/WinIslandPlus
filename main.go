@@ -20,18 +20,21 @@ import (
 //go:embed assets/icon.png
 var icon []byte
 
-const width = 800
+const width = 880
 const height = 234
 
 type app struct {
 	dsh          *harness
+	sources      []*harness
+	openSource   string
+	agentIcons   map[string]*ui.Bitmap
+	agentRects   []ui.Rect
+	agentRegions []mygo.Rectangle
+	agentRadii   []float32
 	stopHarness  context.CancelFunc
 	stopOutside  context.CancelFunc
 	dshOpen      bool
-	dshRect      ui.Rect
-	sideRegion   mygo.Rectangle
 	regionRadius float32
-	sideRadius   float32
 	draft        *draft
 	drag         *dragState
 
@@ -83,20 +86,30 @@ func (a *app) isPlaying() bool {
 	return a.track.playing
 }
 
-func (a *app) setExpanded(mediaOpen, dshOpen bool) {
+func (a *app) setExpanded(mediaOpen bool, openSource string) {
 	if mediaOpen && !a.showMedia() {
 		mediaOpen = false
 	}
-	if dshOpen && a.dsh == nil {
-		dshOpen = false
+	if openSource != "" {
+		found := false
+		for _, s := range a.sources {
+			if s != nil && s.Source == openSource {
+				found = true
+				break
+			}
+		}
+		if !found {
+			openSource = ""
+		}
 	}
 	if mediaOpen {
-		dshOpen = false
+		openSource = ""
 	}
-	wasOpen := a.expanded || a.dshOpen
-	nowOpen := mediaOpen || dshOpen
+	wasOpen := a.expanded || a.openSource != ""
+	nowOpen := mediaOpen || openSource != ""
 	a.expanded = mediaOpen
-	a.dshOpen = dshOpen
+	a.openSource = openSource
+	a.dshOpen = openSource != ""
 	if nowOpen && !wasOpen {
 		a.lastAction = time.Now()
 		a.startOutsideWatch()
@@ -132,11 +145,14 @@ func (a *app) startOutsideWatch() {
 					continue
 				}
 				a.win.Update(func() {
-					if ctx.Err() != nil || (!a.expanded && !a.dshOpen) || a.seeking || a.drag != nil {
+					if ctx.Err() != nil || (!a.expanded && a.openSource == "") || a.seeking || a.drag != nil {
 						return
 					}
-					if cursorOutsideRects(a.win.NativeHandle(), a.region, a.sideRegion) {
-						a.setExpanded(false, false)
+					rects := make([]mygo.Rectangle, 0, 1+len(a.agentRegions))
+					rects = append(rects, a.region)
+					rects = append(rects, a.agentRegions...)
+					if cursorOutsideRects(a.win.NativeHandle(), rects) {
+						a.setExpanded(false, "")
 					}
 				})
 			}
@@ -159,7 +175,7 @@ func (a *app) layout() config {
 	return a.cfg
 }
 func (a *app) visibility() {
-	hidden := !a.showMedia() && a.dsh == nil
+	hidden := !a.showMedia() && len(a.sources) == 0 && a.dsh == nil
 	if hidden == a.hidden {
 		return
 	}
@@ -237,7 +253,7 @@ func (a *app) receive(t track, status string) {
 			a.optimisticUntil = time.Time{}
 		}
 		if old.playing && !t.playing && a.cfg.PauseCollapse && time.Since(a.lastAction) > 2*time.Second {
-			a.setExpanded(false, a.dshOpen)
+			a.setExpanded(false, a.openSource)
 		}
 		a.track = t
 		if changed || old.art != t.art {
@@ -261,8 +277,8 @@ func (a *app) receive(t track, status string) {
 			a.message = status
 			a.expires = time.Now().Add(2 * time.Second)
 		}
-		if a.cfg.IdleCollapse && (a.expanded || a.dshOpen) && !a.lastAction.IsZero() && time.Since(a.lastAction).Seconds() > a.cfg.IdleSeconds && !a.seeking {
-			a.setExpanded(false, false)
+		if a.cfg.IdleCollapse && (a.expanded || a.openSource != "") && !a.lastAction.IsZero() && time.Since(a.lastAction).Seconds() > a.cfg.IdleSeconds && !a.seeking {
+			a.setExpanded(false, "")
 		}
 	})
 }
@@ -304,6 +320,7 @@ func main() {
 	logo, _, _ := image.Decode(bytes.NewReader(icon))
 	a.logo = ui.NewBitmap(logo)
 	a.cover = a.logo
+	a.loadAgentIcons()
 	mygo.App.WhenReady(func() {
 		a.win = mygo.NewWindow(mygo.WindowOptions{Title: appName, Width: width, Height: height, Hidden: true, Frameless: true, Transparent: true, AlwaysOnTop: true, SkipTaskbar: true, DisableResize: true, Content: ui.View(a.island)})
 		if a.win.NativeHandle() == 0 || a.win.Page() != nil {

@@ -35,3 +35,15 @@
 | `UpdatedAtMs` | number | 写入时刻（Unix 毫秒，UTC）。缺省时按写入当下的时刻处理 |
 
 `TotalTokens` 由岛体按 `InputTokens + OutputTokens + CacheReadTokens` 计算，文件里不需要提供。
+
+## 其他 AI 工具自动探测与状态文件
+
+除 DeepSeek Harness 外，WinIslandPlus 也支持在设置「AI 状态岛」中独立开启或关闭以下工具：
+
+| 工具 | 自动探测日志路径 | 可选覆盖状态文件 |
+| --- | --- | --- |
+| Codex（ChatGPT Work） | `%USERPROFILE%\.codex\sessions\YYYY\MM\DD\rollout-*.jsonl` | `%LOCALAPPDATA%\WinIslandPlus\codex-status.json` |
+| Antigravity | `%USERPROFILE%\.gemini\antigravity\brain\*\.system_generated\logs\transcript.jsonl` | `%LOCALAPPDATA%\WinIslandPlus\antigravity-status.json` |
+| Claude Code | `%USERPROFILE%\.claude\projects\*\*.jsonl` | `%LOCALAPPDATA%\WinIslandPlus\claude-status.json` |
+
+多个工具同时运行时，岛体按 `waiting > tool > thinking > done > idle`（同级按更新时间最新者）自动展示当前活跃工具；展开状态岛后，点击右上角来源标签（如 `Codex 1/2`）可循环切换固定来源。

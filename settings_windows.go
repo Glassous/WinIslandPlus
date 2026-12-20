@@ -22,19 +22,38 @@ const (
 var root = filepath.Join(os.Getenv("LOCALAPPDATA"), appName)
 var placements = []string{"顶部居中", "左上角", "右上角", "底部居中", "自定义"}
 var styles = []string{"歌词", "频谱", "进度环"}
+var agentModes = []string{"状态与用量", "上下文长度", "额度 (5h/周)", "精简图标"}
 
 type config struct {
-	DshEnabled                                                 bool
-	PillWidth, AnchorX, AnchorY                                float64
-	Monitor                                                    int64
-	Placement, Style                                           string
-	Persistent, PauseCollapse, IdleCollapse, Highlight, Online bool
-	IdleSeconds                                                float64
-	Offset                                                     map[string]int
+	DshEnabled, CodexEnabled, AntigravityEnabled, ClaudeEnabled bool
+	AgentMode                                                   string
+	PillWidth, AnchorX, AnchorY                                 float64
+	Monitor                                                     int64
+	Placement, Style                                            string
+	Persistent, PauseCollapse, IdleCollapse, Highlight, Online  bool
+	IdleSeconds                                                 float64
+	Offset                                                      map[string]int
 }
 
 func load() (config, error) {
-	cfg := config{DshEnabled: true, PillWidth: 68, AnchorX: 0.5, Placement: placements[0], Style: styles[0], Persistent: true, PauseCollapse: true, IdleCollapse: true, Highlight: true, Online: true, IdleSeconds: 8, Offset: map[string]int{}}
+	cfg := config{
+		DshEnabled:         true,
+		CodexEnabled:       true,
+		AntigravityEnabled: true,
+		ClaudeEnabled:      true,
+		AgentMode:          agentModes[0],
+		PillWidth:          68,
+		AnchorX:            0.5,
+		Placement:          placements[0],
+		Style:              styles[0],
+		Persistent:         true,
+		PauseCollapse:      true,
+		IdleCollapse:       true,
+		Highlight:          true,
+		Online:             true,
+		IdleSeconds:        8,
+		Offset:             map[string]int{},
+	}
 	b, e := os.ReadFile(filepath.Join(root, "settings-mygo.json"))
 	if errors.Is(e, os.ErrNotExist) {
 		return migrate(cfg)
@@ -44,6 +63,16 @@ func load() (config, error) {
 	}
 	if cfg.Offset == nil {
 		cfg.Offset = map[string]int{}
+	}
+	validMode := false
+	for _, m := range agentModes {
+		if cfg.AgentMode == m {
+			validMode = true
+			break
+		}
+	}
+	if !validMode {
+		cfg.AgentMode = agentModes[0]
 	}
 	cfg.PillWidth = min(96, max(60, cfg.PillWidth))
 	cfg.IdleSeconds = min(60, max(2, cfg.IdleSeconds))
@@ -206,7 +235,10 @@ func (a *app) save(d *draft) error {
 		}
 		return e
 	}
-	harnessChanged := d.cfg.DshEnabled != a.cfg.DshEnabled
+	harnessChanged := d.cfg.DshEnabled != a.cfg.DshEnabled ||
+		d.cfg.CodexEnabled != a.cfg.CodexEnabled ||
+		d.cfg.AntigravityEnabled != a.cfg.AntigravityEnabled ||
+		d.cfg.ClaudeEnabled != a.cfg.ClaudeEnabled
 	onlineChanged := d.cfg.Online != a.cfg.Online
 	a.cfg = d.cfg
 	a.loadErr = nil
@@ -308,11 +340,23 @@ func (a *app) preferences(c *ui.Context, d *draft) {
 						ui.Slider(c, &d.cfg.PillWidth, 60, 96).Width(134)
 						ui.Text(c, fmt.Sprintf("%.0f", d.cfg.PillWidth)).FontSize(12).TextColor(textSecondary).Width(22)
 					})
-					toggle("DeepSeek Harness", &d.cfg.DshEnabled)
 					toggle("开机启动", &d.auto)
 				})
 				if oldPlacement != d.cfg.Placement || oldWidth != d.cfg.PillWidth || oldStyle != d.cfg.Style {
 					a.place()
+					a.win.Invalidate()
+				}
+
+				section("AI 状态岛")
+				oldMode := d.cfg.AgentMode
+				card(func() {
+					row("折叠显示", func() { ui.Select(c, &d.cfg.AgentMode, agentModes).Width(160) })
+					toggle("DeepSeek Harness", &d.cfg.DshEnabled)
+					toggle("Codex (ChatGPT Work)", &d.cfg.CodexEnabled)
+					toggle("Antigravity", &d.cfg.AntigravityEnabled)
+					toggle("Claude Code", &d.cfg.ClaudeEnabled)
+				})
+				if oldMode != d.cfg.AgentMode {
 					a.win.Invalidate()
 				}
 

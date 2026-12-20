@@ -36,7 +36,7 @@ func mouseButtonsDown() bool {
 	return (l&0x8000) != 0 || (r&0x8000) != 0
 }
 
-func cursorOutsideRects(hwnd uintptr, r1, r2 mygo.Rectangle) bool {
+func cursorOutsideRects(hwnd uintptr, rects []mygo.Rectangle) bool {
 	var wr winRect
 	if ok, _, _ := getWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&wr))); ok == 0 {
 		return false
@@ -52,12 +52,14 @@ func cursorOutsideRects(hwnd uintptr, r1, r2 mygo.Rectangle) bool {
 	scale := float64(dpi) / 96.0
 	localX := float64(pt.X-wr.Left) / scale
 	localY := float64(pt.Y-wr.Top) / scale
-	inRect := func(r mygo.Rectangle) bool {
-		return r.Width > 0 && r.Height > 0 &&
+	for _, r := range rects {
+		if r.Width > 0 && r.Height > 0 &&
 			localX >= float64(r.X)-2 && localX <= float64(r.X+r.Width)+2 &&
-			localY >= float64(r.Y)-2 && localY <= float64(r.Y+r.Height)+2
+			localY >= float64(r.Y)-2 && localY <= float64(r.Y+r.Height)+2 {
+			return false
+		}
 	}
-	return !inRect(r1) && !inRect(r2)
+	return true
 }
 
 func (a *app) prepare() {
@@ -86,12 +88,26 @@ func (a *app) shape() {
 		region, _, _ := makeRegion.Call(px(r.X), px(r.Y), px(r.X+r.Width)+1, px(r.Y+r.Height)+1, diameter, diameter)
 		return region
 	}
-	region, other := makeRound(a.region, a.regionRadius), makeRound(a.sideRegion, a.sideRadius)
-	if region == 0 {
-		region = other
-	} else if other != 0 {
-		combine.Call(region, region, other, 2) // RGN_OR
-		freeRegion.Call(other)
+	var region uintptr
+	addShape := func(r mygo.Rectangle, rad float32) {
+		part := makeRound(r, rad)
+		if part == 0 {
+			return
+		}
+		if region == 0 {
+			region = part
+		} else {
+			combine.Call(region, region, part, 2) // RGN_OR
+			freeRegion.Call(part)
+		}
+	}
+	addShape(a.region, a.regionRadius)
+	for i := range a.agentRegions {
+		var rad float32
+		if i < len(a.agentRadii) {
+			rad = a.agentRadii[i]
+		}
+		addShape(a.agentRegions[i], rad)
 	}
 	if region != 0 {
 		if ok, _, _ := setRegion.Call(h, region, 1); ok == 0 {

@@ -55,11 +55,20 @@ func hitCtrl(x, y float32) int {
 func (a *app) input(box ui.Element) {
 	px, py, over := box.PointerPosition()
 	inside := over && a.frame.W > 0 && a.frame.Contains(px, py)
-	onDsh := over && a.dsh != nil && a.dshRect.W > 0 && a.dshRect.Contains(px, py)
+	hitAgent := ""
+	if over {
+		for i, r := range a.agentRects {
+			if i < len(a.sources) && a.sources[i] != nil && r.W > 0 && r.Contains(px, py) {
+				hitAgent = a.sources[i].Source
+				break
+			}
+		}
+	}
+	onAgent := hitAgent != ""
 	x := px - a.frame.X
 	y := py - a.frame.Y
 	pressed, clicked, right := box.Pressed(), box.Clicked(), box.RightClicked()
-	if inside || onDsh {
+	if inside || onAgent {
 		a.lastAction = time.Now()
 	}
 	if a.expanded && inside {
@@ -73,8 +82,8 @@ func (a *app) input(box ui.Element) {
 		a.hoverBtn = 0
 		a.pressBtn = 0
 	}
-	// Block right-click inside either island; never open settings on right-click.
-	if right && (inside || onDsh) {
+	// Block right-click inside any island; never open settings on right-click.
+	if right && (inside || onAgent) {
 		return
 	}
 	if a.seeking || pressed && inside && a.expanded && y >= 86 && y < 115 && a.track.duration > 0 {
@@ -85,11 +94,15 @@ func (a *app) input(box ui.Element) {
 		a.seeking = pressed
 		return
 	}
-	if a.dragIsland(pressed, inside || onDsh) {
+	if a.dragIsland(pressed, inside || onAgent) {
 		return
 	}
-	if clicked && onDsh {
-		a.setExpanded(false, !a.dshOpen)
+	if clicked && onAgent {
+		if a.openSource == hitAgent {
+			a.setExpanded(false, "")
+		} else {
+			a.setExpanded(false, hitAgent)
+		}
 		return
 	}
 	if !inside || !clicked {
@@ -115,7 +128,7 @@ func (a *app) input(box ui.Element) {
 		}
 		return
 	}
-	a.setExpanded(!a.expanded, false)
+	a.setExpanded(!a.expanded, "")
 }
 
 func (a *app) island(c *ui.Context) {
@@ -127,9 +140,9 @@ func (a *app) island(c *ui.Context) {
 	playing := a.isPlaying()
 
 	// Prompt idle auto-collapse even when paused or when no media events arrive.
-	if a.cfg.IdleCollapse && (a.expanded || a.dshOpen) && !a.lastAction.IsZero() && !a.seeking && a.drag == nil {
+	if a.cfg.IdleCollapse && (a.expanded || a.openSource != "") && !a.lastAction.IsZero() && !a.seeking && a.drag == nil {
 		if time.Since(a.lastAction).Seconds() > a.cfg.IdleSeconds {
-			a.setExpanded(false, false)
+			a.setExpanded(false, "")
 		} else {
 			c.After(150 * time.Millisecond)
 		}
@@ -162,7 +175,8 @@ func (a *app) island(c *ui.Context) {
 		lyricPillW = max(base, min(438, textWidth+base/2+20))
 	}
 
-	tgt := a.computeTargets(cfg, base, lyricPillW, a.expanded, a.dshOpen)
+	sources := a.sources
+	tgt := a.computeTargetsMulti(cfg, base, lyricPillW, a.expanded, a.openSource, sources)
 	const morphDur = 260 * time.Millisecond
 
 	mx := box.Animate("mx", tgt.media.X, morphDur)
@@ -172,12 +186,22 @@ func (a *app) island(c *ui.Context) {
 	mr := box.Animate("mr", tgt.mediaRad, morphDur)
 	mm := box.Animate("mm", tgt.mediaMorph, morphDur)
 
-	dx := box.Animate("dx", tgt.dsh.X, morphDur)
-	dy := box.Animate("dy", tgt.dsh.Y, morphDur)
-	dw := box.Animate("dw", tgt.dsh.W, morphDur)
-	dh := box.Animate("dh", tgt.dsh.H, morphDur)
-	dr := box.Animate("dr", tgt.dshRad, morphDur)
-	dm := box.Animate("dm", tgt.dshMorph, morphDur)
+	nAgents := len(sources)
+	agentRects := make([]ui.Rect, nAgents)
+	agentRads := make([]float32, nAgents)
+	agentMorphs := make([]float32, nAgents)
+	for i, s := range sources {
+		k := s.Source
+		ax := box.Animate("ax-"+k, tgt.agents[i].X, morphDur)
+		ay := box.Animate("ay-"+k, tgt.agents[i].Y, morphDur)
+		aw := box.Animate("aw-"+k, tgt.agents[i].W, morphDur)
+		ah := box.Animate("ah-"+k, tgt.agents[i].H, morphDur)
+		ar := box.Animate("ar-"+k, tgt.agentRads[i], morphDur)
+		am := box.Animate("am-"+k, tgt.agentMorphs[i], morphDur)
+		agentRects[i] = rect(ax, ay, aw, ah)
+		agentRads[i] = ar
+		agentMorphs[i] = am
+	}
 
 	var playTarget float32
 	if playing {
@@ -203,11 +227,12 @@ func (a *app) island(c *ui.Context) {
 	}
 
 	mediaRect := rect(mx, my, mw, mh)
-	dshRect := rect(dx, dy, dw, dh)
-	a.applyShape(mediaRect, dshRect, mr, dr)
+	a.applyShapes(mediaRect, mr, agentRects, agentRads)
 
 	box.Draw(func(p *ui.Painter, _ ui.Rect) {
-		a.drawHarness(p, dshRect, dr, dm)
+		for i, s := range sources {
+			a.drawAgent(p, s, agentRects[i], agentRads[i], agentMorphs[i], cfg.AgentMode)
+		}
 		if mediaRect.W <= 1 || mediaRect.H <= 1 {
 			return
 		}

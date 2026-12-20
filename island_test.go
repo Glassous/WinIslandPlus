@@ -23,7 +23,7 @@ func TestLyricsCurrentAndNext(t *testing.T) {
 func TestComputeTargetsVerticalDualIsland(t *testing.T) {
 	a := &app{
 		track: track{title: "Song"},
-		dsh:   &harness{Stage: "thinking"},
+		dsh:   &harness{Source: sourceDsh, Stage: "thinking"},
 	}
 	cfg := config{Placement: placements[0], Style: styles[1], PillWidth: 68}
 
@@ -32,39 +32,42 @@ func TestComputeTargetsVerticalDualIsland(t *testing.T) {
 	if !collapsed.mediaCircle {
 		t.Fatal("expected media island to be circular when both islands coexist and collapsed")
 	}
-	if collapsed.dsh.Y != collapsed.media.Y {
-		t.Fatalf("expected same pill row Y, got dsh=%v media=%v", collapsed.dsh.Y, collapsed.media.Y)
+	if len(collapsed.agents) != 1 {
+		t.Fatalf("expected 1 agent island, got %d", len(collapsed.agents))
+	}
+	if collapsed.agents[0].Y != collapsed.media.Y {
+		t.Fatalf("expected same pill row Y, got dsh=%v media=%v", collapsed.agents[0].Y, collapsed.media.Y)
 	}
 	if collapsed.media.W != collapsed.media.H {
 		t.Fatalf("expected circular media bounds, got %vx%v", collapsed.media.W, collapsed.media.H)
 	}
-	if collapsed.dsh.X+collapsed.dsh.W >= collapsed.media.X {
+	if collapsed.agents[0].X+collapsed.agents[0].W >= collapsed.media.X {
 		t.Fatalf("expected dsh pill to the left of media circle")
 	}
 
 	// Media expanded: media moves below DSH onto card row.
 	mediaOpen := a.computeTargets(cfg, 68, 68, true, false)
-	if mediaOpen.media.Y <= mediaOpen.dsh.Y+mediaOpen.dsh.H {
-		t.Fatalf("expected media card below dsh pill: dsh=%+v media=%+v", mediaOpen.dsh, mediaOpen.media)
+	if mediaOpen.media.Y <= mediaOpen.agents[0].Y+mediaOpen.agents[0].H {
+		t.Fatalf("expected media card below dsh pill: dsh=%+v media=%+v", mediaOpen.agents[0], mediaOpen.media)
 	}
 	if mediaOpen.media.W != cardWidth || mediaOpen.media.H != cardHeight {
 		t.Fatalf("unexpected media card size: %vx%v", mediaOpen.media.W, mediaOpen.media.H)
 	}
 
-	// DSH expanded: DSH moves below media onto card row with compact 88px height.
+	// DSH expanded: DSH moves below media onto card row with compact card height.
 	dshOpen := a.computeTargets(cfg, 68, 68, false, true)
-	if dshOpen.dsh.Y <= dshOpen.media.Y+dshOpen.media.H {
-		t.Fatalf("expected dsh card below media pill: media=%+v dsh=%+v", dshOpen.media, dshOpen.dsh)
+	if dshOpen.agents[0].Y <= dshOpen.media.Y+dshOpen.media.H {
+		t.Fatalf("expected dsh card below media pill: media=%+v dsh=%+v", dshOpen.media, dshOpen.agents[0])
 	}
-	if dshOpen.dsh.H != dshCardH {
-		t.Fatalf("expected compact dsh card height %v, got %v", dshCardH, dshOpen.dsh.H)
+	if dshOpen.agents[0].H != dshCardH {
+		t.Fatalf("expected compact dsh card height %v, got %v", dshCardH, dshOpen.agents[0].H)
 	}
 
 	// Bottom anchored: card row sits above pill row.
 	bottomCfg := config{Placement: placements[3], Style: styles[1], PillWidth: 68}
 	bottomOpen := a.computeTargets(bottomCfg, 68, 68, true, false)
-	if bottomOpen.media.Y+bottomOpen.media.H >= bottomOpen.dsh.Y {
-		t.Fatalf("expected media card above dsh pill when bottom-anchored: media=%+v dsh=%+v", bottomOpen.media, bottomOpen.dsh)
+	if bottomOpen.media.Y+bottomOpen.media.H >= bottomOpen.agents[0].Y {
+		t.Fatalf("expected media card above dsh pill when bottom-anchored: media=%+v dsh=%+v", bottomOpen.media, bottomOpen.agents[0])
 	}
 }
 

@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	_ "embed"
 	"encoding/json"
 	"fmt"
+	"image"
 	"io"
 	"os"
 	"path/filepath"
@@ -17,13 +19,158 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+//go:embed assets/icons/dsh.png
+var dshIconPNG []byte
+
+//go:embed assets/icons/codex.png
+var codexIconPNG []byte
+
+//go:embed assets/icons/antigravity.png
+var antigravityIconPNG []byte
+
+//go:embed assets/icons/claude.png
+var claudeIconPNG []byte
+
+func decodeIconBitmap(data []byte) *ui.Bitmap {
+	img, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil
+	}
+	return ui.NewBitmap(img)
+}
+
+func (a *app) loadAgentIcons() {
+	a.agentIcons = map[string]*ui.Bitmap{
+		sourceDsh:         decodeIconBitmap(dshIconPNG),
+		sourceCodex:       decodeIconBitmap(codexIconPNG),
+		sourceAntigravity: decodeIconBitmap(antigravityIconPNG),
+		sourceClaude:      decodeIconBitmap(claudeIconPNG),
+	}
+}
+
+func (a *app) agentIcon(source string) *ui.Bitmap {
+	if a.agentIcons == nil {
+		return nil
+	}
+	return a.agentIcons[source]
+}
+
 type harness struct {
+	Source                                             string
 	Running                                            *bool
 	Stage, StageLabel, Tool, Model, Provider, AuthMode string
 	InputTokens, OutputTokens, CacheReadTokens         int64
+	ContextUsed, ContextWindow                         int64
+	Quota5hUsed, QuotaWeekUsed                         *float64
+	Quota5hReset, QuotaWeekReset                       int64
+	PlanType                                           string
 	Balance, SessionCost                               *float64
 	Currency, BalanceCurrency                          string
 	UpdatedAtMs                                        int64
+}
+
+func formatCompactTokens(n int64) string {
+	if n >= 1000000 {
+		return fmt.Sprintf("%.1fm", float64(n)/1000000.0)
+	}
+	if n >= 1000 {
+		return fmt.Sprintf("%dk", n/1000)
+	}
+	return fmt.Sprintf("%d", n)
+}
+
+func (h harness) contextShort() string {
+	if h.ContextUsed <= 0 && h.ContextWindow <= 0 {
+		return "--"
+	}
+	if h.ContextWindow > 0 {
+		return fmt.Sprintf("%s/%s", formatCompactTokens(h.ContextUsed), formatCompactTokens(h.ContextWindow))
+	}
+	return formatCompactTokens(h.ContextUsed)
+}
+
+func (h harness) contextLong() string {
+	if h.ContextUsed <= 0 && h.ContextWindow <= 0 {
+		return ""
+	}
+	if h.ContextWindow > 0 {
+		pct := float64(h.ContextUsed) * 100.0 / float64(h.ContextWindow)
+		return fmt.Sprintf("上下文 %s/%s (%.0f%%)", formatCompactTokens(h.ContextUsed), formatCompactTokens(h.ContextWindow), pct)
+	}
+	return fmt.Sprintf("上下文 %s", formatCompactTokens(h.ContextUsed))
+}
+
+func formatPct(v *float64) string {
+	if v == nil {
+		return "--"
+	}
+	return fmt.Sprintf("%.0f%%", *v)
+}
+
+// Always returns both 5h and weekly limits together.
+func (h harness) quotaShort() string {
+	return fmt.Sprintf("5h %s · 周 %s", formatPct(h.Quota5hUsed), formatPct(h.QuotaWeekUsed))
+}
+
+func (h harness) hasQuota() bool {
+	return h.Quota5hUsed != nil || h.QuotaWeekUsed != nil
+}
+
+func quotaColor(v *float64, fallback ui.Color) ui.Color {
+	if v == nil {
+		return fallback
+	}
+	if *v >= 90 {
+		return ui.Hex("#ff7a7a")
+	}
+	if *v >= 70 {
+		return ui.Hex("#ffbf70")
+	}
+	return mint
+}
+
+func (h harness) pillMetrics(mode string) (primary, secondary string) {
+	switch mode {
+	case agentModes[1]: // 上下文长度
+		return h.contextShort(), ""
+	case agentModes[2]: // 额度 (5h/周)
+		return h.quotaShort(), ""
+	case agentModes[3]: // 精简图标
+		return "", ""
+	default: // 状态与用量
+		return h.label(), formatCompactTokens(h.tokens())
+	}
+}
+
+func agentPillWidth(mode string, h *harness) float32 {
+	switch mode {
+	case agentModes[1]: // 上下文长度
+		if h != nil && h.ContextWindow > 0 {
+			return 118
+		}
+		return 88
+	case agentModes[2]: // 额度 (5h/周)
+		return 144
+	case agentModes[3]: // 精简图标
+		return 48
+	default: // 状态与用量
+		return 128
+	}
+}
+
+func (h harness) sourceLabel() string {
+	switch h.Source {
+	case sourceCodex:
+		return "Codex"
+	case sourceAntigravity:
+		return "AGY"
+	case sourceClaude:
+		return "Claude"
+	case sourceDsh:
+		return "DSH"
+	default:
+		return "DSH"
+	}
 }
 
 func (h harness) label() string {
@@ -62,10 +209,11 @@ func (h harness) money() string {
 	}
 	return strings.Join(items, "    ")
 }
-func harnessRunning() bool {
+func detectRunningAgents() agentFlags {
+	var flags agentFlags
 	snap, e := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if e != nil {
-		return false
+		return flags
 	}
 	defer windows.CloseHandle(snap)
 	var p windows.ProcessEntry32
@@ -73,10 +221,16 @@ func harnessRunning() bool {
 	for e = windows.Process32First(snap, &p); e == nil; e = windows.Process32Next(snap, &p) {
 		switch strings.ToLower(windows.UTF16ToString(p.ExeFile[:])) {
 		case "deepseek harness.exe", "dsh.exe", "dsh":
-			return true
+			flags.dsh = true
+		case "chatgpt.exe", "codex.exe", "codex", "codex-code-mode-host.exe":
+			flags.codex = true
+		case "antigravity.exe":
+			flags.antigravity = true
+		case "claude.exe", "claude":
+			flags.claude = true
 		}
 	}
-	return false
+	return flags
 }
 func readJSON(path string, limit int64, target any) bool {
 	f, e := os.Open(path)
@@ -86,11 +240,14 @@ func readJSON(path string, limit int64, target any) bool {
 	defer f.Close()
 	return json.NewDecoder(io.LimitReader(f, limit)).Decode(target) == nil
 }
-func statusFile(home string, now time.Time) *harness {
-	for _, path := range []string{filepath.Join(root, "dsh-status.json"), filepath.Join(home, "winisland-status.json")} {
+func statusFileAt(paths []string, source string, now time.Time) *harness {
+	for _, path := range paths {
 		var h harness
 		if !readJSON(path, 128<<10, &h) {
 			continue
+		}
+		if h.Source == "" {
+			h.Source = source
 		}
 		if h.Running != nil && !*h.Running {
 			return nil
@@ -185,6 +342,9 @@ func (s *sessionTail) event(line []byte) {
 			h.CacheReadTokens += u.CacheReadTokens
 			s.seq = ev.Seq
 		}
+		if ctx := ev.Data.Usage.InputTokens + ev.Data.Usage.CacheReadTokens; ctx > 0 {
+			h.ContextUsed = ctx
+		}
 		if m := ev.Data.Message.Source; m.Model != "" {
 			h.Model = m.Model
 			h.Provider = m.Provider
@@ -263,71 +423,216 @@ func (s *sessionTail) snapshot(now time.Time) harness {
 	}
 	return h
 }
+func mergeStatus(override *harness, base harness) *harness {
+	if override == nil {
+		b := base
+		return &b
+	}
+	if override.Source == "" {
+		override.Source = base.Source
+	}
+	if override.Model == "" {
+		override.Model = base.Model
+	}
+	if override.Provider == "" {
+		override.Provider = base.Provider
+	}
+	if override.tokens() == 0 {
+		override.InputTokens = base.InputTokens
+		override.OutputTokens = base.OutputTokens
+		override.CacheReadTokens = base.CacheReadTokens
+	}
+	if override.SessionCost == nil && base.SessionCost != nil {
+		c := *base.SessionCost
+		override.SessionCost = &c
+		if override.Currency == "" {
+			override.Currency = base.Currency
+		}
+	}
+	if override.ContextUsed == 0 && base.ContextUsed > 0 {
+		override.ContextUsed = base.ContextUsed
+	}
+	if override.ContextWindow == 0 && base.ContextWindow > 0 {
+		override.ContextWindow = base.ContextWindow
+	}
+	if override.Quota5hUsed == nil && base.Quota5hUsed != nil {
+		v := *base.Quota5hUsed
+		override.Quota5hUsed = &v
+		override.Quota5hReset = base.Quota5hReset
+	}
+	if override.QuotaWeekUsed == nil && base.QuotaWeekUsed != nil {
+		v := *base.QuotaWeekUsed
+		override.QuotaWeekUsed = &v
+		override.QuotaWeekReset = base.QuotaWeekReset
+	}
+	if override.PlanType == "" {
+		override.PlanType = base.PlanType
+	}
+	return override
+}
+
 func (a *app) monitorHarness() {
 	if a.stopHarness != nil {
 		a.stopHarness()
 		a.stopHarness = nil
 	}
-	if !a.cfg.DshEnabled {
+	cfg := a.cfg
+	if !cfg.DshEnabled && !cfg.CodexEnabled && !cfg.AntigravityEnabled && !cfg.ClaudeEnabled {
 		a.dsh = nil
-		a.setExpanded(a.expanded, false)
+		a.sources = nil
+		a.openSource = ""
+		a.agentRects = nil
+		a.agentRegions = nil
+		a.agentRadii = nil
+		a.setExpanded(a.expanded, "")
 		a.visibility()
 		return
 	}
 	ctx, stop := context.WithCancel(context.Background())
 	a.stopHarness = stop
 	go func() {
-		home := filepath.Join(os.Getenv("USERPROFILE"), ".dsh")
-		dec, e := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(32<<20))
-		if e != nil {
-			return
+		userProfile := os.Getenv("USERPROFILE")
+		dshHome := filepath.Join(userProfile, ".dsh")
+		codexDir := filepath.Join(userProfile, ".codex", "sessions")
+		agyDir := filepath.Join(userProfile, ".gemini", "antigravity", "brain")
+		claudeDir := filepath.Join(userProfile, ".claude", "projects")
+
+		var dec *zstd.Decoder
+		if cfg.DshEnabled {
+			if d, e := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(32<<20)); e == nil {
+				dec = d
+				defer dec.Close()
+			}
 		}
-		defer dec.Close()
-		var session sessionTail
+
+		var dshSession sessionTail
+		var cdxSession codexTail
+		var agySession antigravityTail
+		var cldSession claudeTail
+		var cldMtime time.Time
+		var cldHasFile bool
+		qc := newQuotaCache()
+
 		var scan time.Time
-		var active bool
+		var flags agentFlags
 		for ctx.Err() == nil {
 			now := time.Now()
 			if now.Sub(scan) >= 2*time.Second {
 				scan = now
-				active = harnessRunning()
-				if active {
-					session.attach(home)
+				flags = detectRunningAgents()
+				if cfg.DshEnabled && flags.dsh {
+					dshSession.attach(dshHome)
 				} else {
-					session = sessionTail{}
+					dshSession = sessionTail{}
+				}
+				if cfg.CodexEnabled && flags.codex {
+					cdxSession.attach(codexDir)
+				} else {
+					cdxSession = codexTail{}
+				}
+				if cfg.AntigravityEnabled && flags.antigravity {
+					agySession.attach(agyDir)
+				} else {
+					agySession = antigravityTail{}
+				}
+				if cfg.ClaudeEnabled {
+					cldMtime, cldHasFile = cldSession.attach(claudeDir)
+					if !flags.claude && !(cldHasFile && now.Sub(cldMtime) <= 120*time.Second) {
+						cldSession = claudeTail{}
+					}
+				} else {
+					cldSession = claudeTail{}
+					cldHasFile = false
 				}
 			}
-			h := statusFile(home, now)
-			if active {
-				if session.path != "" {
-					session.pump(dec)
-				}
-				base := session.snapshot(now)
-				if h == nil {
-					h = &base
-				} else {
-					if h.Model == "" {
-						h.Model = base.Model
+
+			var sources []*harness
+
+			if cfg.DshEnabled {
+				ov := statusFileAt([]string{filepath.Join(root, "dsh-status.json"), filepath.Join(dshHome, "winisland-status.json")}, sourceDsh, now)
+				if flags.dsh && dec != nil {
+					if dshSession.path != "" {
+						dshSession.pump(dec)
 					}
-					if h.tokens() == 0 {
-						h.InputTokens = base.InputTokens
-						h.OutputTokens = base.OutputTokens
-						h.CacheReadTokens = base.CacheReadTokens
-					}
+					base := dshSession.snapshot(now)
+					base.Source = sourceDsh
+					sources = append(sources, mergeStatus(ov, base))
+				} else if ov != nil {
+					sources = append(sources, ov)
 				}
 			}
+
+			if cfg.CodexEnabled {
+				ov := statusFileAt([]string{filepath.Join(root, "codex-status.json")}, sourceCodex, now)
+				if flags.codex {
+					qc.maybeRefreshCodex(ctx, userProfile)
+					cdxSession.pump()
+					base := cdxSession.snapshot(now)
+					if q := qc.getCodex(); q != nil {
+						q.apply(&base)
+					}
+					sources = append(sources, mergeStatus(ov, base))
+				} else if ov != nil {
+					sources = append(sources, ov)
+				}
+			}
+
+			if cfg.AntigravityEnabled {
+				ov := statusFileAt([]string{filepath.Join(root, "antigravity-status.json")}, sourceAntigravity, now)
+				if flags.antigravity {
+					agySession.pump()
+					sources = append(sources, mergeStatus(ov, agySession.snapshot(now)))
+				} else if ov != nil {
+					sources = append(sources, ov)
+				}
+			}
+
+			if cfg.ClaudeEnabled {
+				ov := statusFileAt([]string{filepath.Join(root, "claude-status.json")}, sourceClaude, now)
+				claudeActive := flags.claude || (cldHasFile && now.Sub(cldMtime) <= 120*time.Second)
+				if claudeActive {
+					qc.maybeRefreshClaude(ctx, userProfile)
+					if cldSession.tail.path != "" {
+						cldSession.pump()
+					}
+					base := cldSession.snapshot(now)
+					if q := qc.getClaude(); q != nil {
+						q.apply(&base)
+					}
+					sources = append(sources, mergeStatus(ov, base))
+				} else if ov != nil {
+					sources = append(sources, ov)
+				}
+			}
+
 			a.win.Update(func() {
 				if ctx.Err() != nil {
 					return
 				}
-				a.dsh = h
-				if h == nil && a.dshOpen {
-					a.setExpanded(a.expanded, false)
+				ordered := sortSources(sources)
+				a.sources = ordered
+				if a.openSource != "" {
+					found := false
+					for _, s := range ordered {
+						if s.Source == a.openSource {
+							found = true
+							break
+						}
+					}
+					if !found {
+						a.openSource = ""
+					}
+				}
+				picked := pickActive(ordered, a.openSource)
+				a.dsh = picked
+				a.dshOpen = a.openSource != ""
+				if picked == nil && a.openSource != "" {
+					a.setExpanded(a.expanded, "")
 				}
 				a.visibility()
 			})
 			wait := 2 * time.Second
-			if active || h != nil {
+			if len(sources) > 0 {
 				wait = 550 * time.Millisecond
 			}
 			select {
@@ -338,8 +643,7 @@ func (a *app) monitorHarness() {
 		}
 	}()
 }
-func (a *app) drawHarness(p *ui.Painter, r ui.Rect, radius, morph float32) {
-	h := a.dsh
+func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph float32, mode string) {
 	if h == nil || r.W <= 1 || r.H <= 1 {
 		return
 	}
@@ -352,52 +656,95 @@ func (a *app) drawHarness(p *ui.Painter, r ui.Rect, radius, morph float32) {
 		} else if h.Stage == "done" {
 			dot = ui.Hex("#7dd3fc")
 		}
+		ico := a.agentIcon(h.Source)
+
 		// Compact pill layer (fades out as morph increases).
 		if morph < 0.7 {
 			alpha := max(0, min(1, 1-morph/0.55))
-			px, py := r.X+13, r.Y+(r.H-16)/2
-			p.Fill(rect(px, py+4, 8, 8), dot.Alpha(alpha), 4)
-			p.Text(px+15, py-1, h.label(), 12.5, white.Alpha(alpha))
-			shortTok := fmt.Sprintf("%dk", h.tokens()/1000)
-			if h.tokens() < 1000 {
-				shortTok = fmt.Sprintf("%d", h.tokens())
+			cy := r.Y + r.H/2
+			px := r.X + 10
+			if ico != nil && alpha > 0.2 {
+				p.Image(ico, rect(px, cy-7, 14, 14), ui.Contain)
+				px += 18
 			}
-			tw := measure(p, shortTok, 11)
-			if r.W > 96 {
-				p.Text(r.X+r.W-tw-12, py, shortTok, 11, dim.Alpha(alpha))
+			p.Fill(rect(px, cy-3.5, 7, 7), dot.Alpha(alpha), 3.5)
+			px += 11
+			primary, secondary := h.pillMetrics(mode)
+			if primary != "" {
+				tc := white.Alpha(alpha)
+				if mode == agentModes[2] {
+					tc = quotaColor(h.Quota5hUsed, white).Alpha(alpha)
+				}
+				p.Text(px, cy-8, primary, 11.5, tc)
+			}
+			if secondary != "" && r.W > 96 {
+				tw := measure(p, secondary, 10.5)
+				p.Text(r.X+r.W-tw-11, cy-7, secondary, 10.5, dim.Alpha(alpha))
 			}
 		}
-		// Compact 88px expanded card layer (fades in as morph approaches 1).
+
+		// Expanded card layer (fades in as morph approaches 1).
 		if morph > 0.3 {
 			alpha := max(0, min(1, (morph-0.3)/0.5))
-			x, y := r.X+18, r.Y+16
-			// Header row: status dot + stage + optional tool chip
-			p.Fill(rect(x, y+6, 10, 10), dot.Alpha(alpha), 5)
+			x, y := r.X+16, r.Y+14
+			// Row 1: icon + status dot + stage + tool/model + source badge
+			hx := x
+			if ico != nil && alpha > 0.2 {
+				p.Image(ico, rect(hx, y+2, 16, 16), ui.Contain)
+				hx += 22
+			}
+			p.Fill(rect(hx, y+5, 9, 9), dot.Alpha(alpha), 4.5)
+			hx += 15
 			title := h.label()
-			p.Text(x+18, y, title, 15.5, white.Alpha(alpha))
-			tw := measure(p, title, 15.5)
-			if h.Tool != "" {
-				toolW := min(132, measure(p, h.Tool, 10.5)+12)
-				chip := rect(x+26+tw, y+2, toolW, 18)
+			p.Text(hx, y-1, title, 15, white.Alpha(alpha))
+			tw := measure(p, title, 15)
+
+			badgeText := h.sourceLabel()
+			if h.PlanType != "" {
+				badgeText = fmt.Sprintf("%s · %s", badgeText, strings.ToUpper(h.PlanType[:1])+h.PlanType[1:])
+			}
+			bw := measure(p, badgeText, 10) + 12
+			bx := r.X + r.W - 16 - bw
+			badge := rect(bx, y+1, bw, 18)
+			p.Fill(badge, white.Alpha(0.09*alpha), 5)
+			p.Text(badge.X+6, badge.Y+2, badgeText, 10, ui.Hex("#d4d4da").Alpha(alpha))
+
+			chipX := hx + tw + 8
+			maxChipW := max(0, bx-8-chipX)
+			if h.Tool != "" && maxChipW > 28 {
+				toolW := min(maxChipW, min(124, measure(p, h.Tool, 10.5)+12))
+				chip := rect(chipX, y+1, toolW, 18)
 				p.Fill(chip, white.Alpha(0.09*alpha), 5)
 				p.Clip(chip, 5, func() {
 					p.Text(chip.X+6, chip.Y+2, h.Tool, 10.5, ui.Hex("#c4c4ca").Alpha(alpha))
 				})
-			} else if h.Model != "" {
-				p.Text(x+26+tw, y+3, h.Model, 11.5, ui.Hex("#6e6e76").Alpha(alpha))
+			} else if h.Model != "" && maxChipW > 28 {
+				p.Clip(rect(chipX, y+1, maxChipW, 18), 0, func() {
+					p.Text(chipX, y+2, h.Model, 11, ui.Hex("#7e7e86").Alpha(alpha))
+				})
 			}
-			// Metrics row
-			by := y + 32
-			metrics := fmt.Sprintf("输入 %d · 输出 %d · 缓存 %d", h.InputTokens, h.OutputTokens, h.CacheReadTokens)
-			p.Text(x+18, by, metrics, 11.5, dim.Alpha(alpha))
+
+			// Row 2: Token usage + optional cost/balance
+			by := y + 29
+			metrics := fmt.Sprintf("输入 %s · 输出 %s · 缓存 %s", formatCompactTokens(h.InputTokens), formatCompactTokens(h.OutputTokens), formatCompactTokens(h.CacheReadTokens))
+			p.Text(x, by, metrics, 11.5, dim.Alpha(alpha))
 			if money := h.money(); money != "" {
-				mw := measure(p, money, 11.5)
-				if x+18+measure(p, metrics, 11.5)+16+mw < r.X+r.W-16 {
-					p.Text(r.X+r.W-18-mw, by, money, 11.5, white.Alpha(0.88*alpha))
-				} else {
-					p.Text(x+18, by+18, money, 11, white.Alpha(0.82*alpha))
-				}
+				mw := measure(p, money, 11)
+				p.Text(r.X+r.W-16-mw, by, money, 11, white.Alpha(0.88*alpha))
 			}
+
+			// Row 3: Context length + 5h & weekly quotas
+			qy := by + 23
+			ctxStr := h.contextLong()
+			if ctxStr == "" {
+				ctxStr = "上下文 --"
+			}
+			p.Text(x, qy, ctxStr, 11, ui.Hex("#a8a8b2").Alpha(alpha))
+
+			q5 := h.quotaShort()
+			qw := measure(p, q5, 11)
+			qc := quotaColor(h.Quota5hUsed, ui.Hex("#a8a8b2"))
+			p.Text(r.X+r.W-16-qw, qy, q5, 11, qc.Alpha(alpha))
 		}
 	})
 }

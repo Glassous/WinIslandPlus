@@ -56,17 +56,20 @@ func boxRegion(r ui.Rect) mygo.Rectangle {
 const (
 	rowGap     float32 = 8
 	pillGap    float32 = 8
-	cardWidth  float32 = 336
+	cardWidth  float32 = 348
 	cardHeight float32 = 170
-	dshCardH   float32 = 88
+	dshCardH   float32 = 104
 	edgeMargin float32 = 11
 )
 
 type islandTargets struct {
-	media, dsh           ui.Rect
-	mediaRad, dshRad     float32
-	mediaMorph, dshMorph float32
-	mediaCircle          bool
+	media       ui.Rect
+	mediaRad    float32
+	mediaMorph  float32
+	mediaCircle bool
+	agents      []ui.Rect
+	agentRads   []float32
+	agentMorphs []float32
 }
 
 func isBottomAnchored(cfg config) bool {
@@ -104,12 +107,13 @@ func anchorCenterX(cfg config, groupW float32) float32 {
 	}
 }
 
-func (a *app) computeTargets(cfg config, base, lyricPillW float32, expanded, dshOpen bool) islandTargets {
+func (a *app) computeTargetsMulti(cfg config, base, lyricPillW float32, expanded bool, openSource string, sources []*harness) islandTargets {
 	pillH := base / 2
 	pillR := pillH / 2
 	bottom := isBottomAnchored(cfg)
 	hasMedia := a.showMedia()
-	hasDsh := a.dsh != nil
+	nAgents := len(sources)
+	anyOpen := (expanded && hasMedia) || openSource != ""
 
 	pillY := edgeMargin
 	cardY := pillY + pillH + rowGap
@@ -118,97 +122,142 @@ func (a *app) computeTargets(cfg config, base, lyricPillW float32, expanded, dsh
 		cardY = pillY - rowGap - cardHeight
 	}
 
-	dshPillW := float32(0)
-	if hasDsh {
-		dshPillW = 128
-	}
-
 	mediaPillW := base
 	if cfg.Style == styles[0] && lyricPillW > mediaPillW {
 		mediaPillW = lyricPillW
 	}
 
-	// Determine horizontal reference center based on placement.
-	refW := cardWidth
-	if !expanded && !dshOpen {
-		if hasMedia && hasDsh {
-			refW = dshPillW + pillGap + pillH
-		} else if hasMedia {
-			refW = mediaPillW
-		} else if hasDsh {
-			refW = dshPillW
+	// Calculate collapsed pill widths for all active agents.
+	pillWidths := make([]float32, nAgents)
+	totalAgentsW := float32(0)
+	openIdx := -1
+	for i, s := range sources {
+		w := agentPillWidth(cfg.AgentMode, s)
+		pillWidths[i] = w
+		totalAgentsW += w
+		if openSource != "" && s != nil && s.Source == openSource {
+			openIdx = i
 		}
+	}
+	if nAgents > 1 {
+		totalAgentsW += pillGap * float32(nAgents-1)
+	}
+
+	// Determine the pill-row items (all collapsed islands stay on the pill row).
+	mediaAsCircle := hasMedia && nAgents > 0
+	rowMediaW := mediaPillW
+	if mediaAsCircle {
+		rowMediaW = pillH
+	}
+	pillRowAgentsW := float32(0)
+	pillRowCount := 0
+	for i := range sources {
+		if i == openIdx {
+			continue
+		}
+		pillRowAgentsW += pillWidths[i]
+		pillRowCount++
+	}
+	if pillRowCount > 1 {
+		pillRowAgentsW += pillGap * float32(pillRowCount-1)
+	}
+	pillRowW := pillRowAgentsW
+	if hasMedia && !expanded {
+		if pillRowW > 0 {
+			pillRowW += pillGap
+		}
+		pillRowW += rowMediaW
+	}
+
+	refW := pillRowW
+	if anyOpen {
+		refW = max(refW, cardWidth)
 	}
 	center := anchorCenterX(cfg, refW)
 	clampX := func(x, w float32) float32 {
 		return max(0, min(width-w, x))
 	}
 
-	var out islandTargets
+	out := islandTargets{
+		agents:      make([]ui.Rect, nAgents),
+		agentRads:   make([]float32, nAgents),
+		agentMorphs: make([]float32, nAgents),
+	}
 
-	// Media default: centered pill on pill row.
-	if hasMedia {
-		mx := clampX(center-mediaPillW/2, mediaPillW)
-		out.media = rect(mx, pillY, mediaPillW, pillH)
+	// Place pill row items left-to-right: non-expanded agents, then non-expanded media.
+	curX := clampX(center-pillRowW/2, pillRowW)
+	for i := range sources {
+		if i == openIdx {
+			continue
+		}
+		out.agents[i] = rect(curX, pillY, pillWidths[i], pillH)
+		out.agentRads[i] = pillR
+		out.agentMorphs[i] = 0
+		curX += pillWidths[i] + pillGap
+	}
+	if hasMedia && !expanded {
+		out.media = rect(curX, pillY, rowMediaW, pillH)
 		out.mediaRad = pillR
 		out.mediaMorph = 0
+		out.mediaCircle = mediaAsCircle
 	}
 
-	// DSH default: centered pill on pill row.
-	if hasDsh {
-		dx := clampX(center-dshPillW/2, dshPillW)
-		out.dsh = rect(dx, pillY, dshPillW, pillH)
-		out.dshRad = pillR
-		out.dshMorph = 0
-	}
-
-	// Both present & collapsed: DSH pill left + media circle right on pill row.
-	if hasMedia && hasDsh && !expanded && !dshOpen {
-		groupW := dshPillW + pillGap + pillH
-		startX := clampX(center-groupW/2, groupW)
-		out.dsh = rect(startX, pillY, dshPillW, pillH)
-		out.dshRad = pillR
-		out.media = rect(startX+dshPillW+pillGap, pillY, pillH, pillH)
-		out.mediaRad = pillR
-		out.mediaCircle = true
-		return out
-	}
-
-	// Media expanded: card on card row, DSH pill centered on pill row.
+	// Place expanded media card.
 	if expanded && hasMedia {
 		mx := clampX(center-cardWidth/2, cardWidth)
 		out.media = rect(mx, cardY, cardWidth, cardHeight)
 		out.mediaRad = 28
 		out.mediaMorph = 1
-		return out
 	}
 
-	// DSH expanded: compact card on card row, media pill centered on pill row.
-	if dshOpen && hasDsh {
+	// Place expanded agent card.
+	if openIdx >= 0 {
 		dx := clampX(center-cardWidth/2, cardWidth)
 		dy := cardY
 		if bottom {
 			dy = cardY + cardHeight - dshCardH
 		}
-		out.dsh = rect(dx, dy, cardWidth, dshCardH)
-		out.dshRad = 24
-		out.dshMorph = 1
+		out.agents[openIdx] = rect(dx, dy, cardWidth, dshCardH)
+		out.agentRads[openIdx] = 24
+		out.agentMorphs[openIdx] = 1
 	}
 
 	return out
 }
 
-func (a *app) applyShape(mediaRect, dshRect ui.Rect, mediaR, dshR float32) {
+// Keep single-agent wrapper for existing tests and compatibility.
+func (a *app) computeTargets(cfg config, base, lyricPillW float32, expanded, dshOpen bool) islandTargets {
+	var sources []*harness
+	openSrc := ""
+	if a.dsh != nil {
+		sources = []*harness{a.dsh}
+		if dshOpen {
+			openSrc = a.dsh.Source
+		}
+	}
+	return a.computeTargetsMulti(cfg, base, lyricPillW, expanded, openSrc, sources)
+}
+
+func (a *app) applyShapes(mediaRect ui.Rect, mediaR float32, agentRects []ui.Rect, agentRads []float32) {
 	a.frame = mediaRect
-	a.dshRect = dshRect
-	hit, other := boxRegion(mediaRect), boxRegion(dshRect)
+	a.agentRects = agentRects
+	hit := boxRegion(mediaRect)
 	mr := float32(math.Round(float64(mediaR)))
-	dr := float32(math.Round(float64(dshR)))
-	if (hit != a.region || other != a.sideRegion || mr != a.regionRadius || dr != a.sideRadius) && a.win != nil {
+	regs := make([]mygo.Rectangle, len(agentRects))
+	rads := make([]float32, len(agentRects))
+	changed := hit != a.region || mr != a.regionRadius || len(regs) != len(a.agentRegions)
+	for i, r := range agentRects {
+		regs[i] = boxRegion(r)
+		rads[i] = float32(math.Round(float64(agentRads[i])))
+		if !changed && (regs[i] != a.agentRegions[i] || rads[i] != a.agentRadii[i]) {
+			changed = true
+		}
+	}
+	if changed && a.win != nil {
 		a.region = hit
-		a.sideRegion = other
 		a.regionRadius = mr
-		a.sideRadius = dr
+		a.agentRegions = regs
+		a.agentRadii = rads
 		a.shape()
 	}
 }
