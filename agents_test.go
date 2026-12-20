@@ -171,7 +171,7 @@ func TestCodexQuotaAndContext(t *testing.T) {
 	if snap.PlanType != "plus" {
 		t.Fatalf("unexpected plan type: %q", snap.PlanType)
 	}
-	if got := snap.quotaShort(); got != "5h 92% · 周 18%" {
+	if got := snap.quotaShort(); got != "剩余 5h 8% · 周 82%" {
 		t.Fatalf("unexpected quotaShort: %q", got)
 	}
 }
@@ -219,15 +219,15 @@ func TestParseCodexWhamUsageAndExpiry(t *testing.T) {
 		t.Fatalf("unexpected codex wham quota: %+v", q)
 	}
 
-	// Expired 5h window in JSONL snapshot should reset to 0% rather than staying stale.
+	// After reset, a window is unknown until a fresh sample arrives.
 	var c codexTail
 	c.state = harness{Source: sourceCodex, Stage: "idle"}
-	line := `{"timestamp":"2026-12-20T08:51:27Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":1000},"model_context_window":200000},"rate_limits":{"primary":{"used_percent":92.0,"window_minutes":300,"resets_at":1797763822},"secondary":{"used_percent":18.0,"window_minutes":10080,"resets_at":1798329780}}}}`
+	line := `{"timestamp":"2026-12-20T10:49:27Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":1000},"model_context_window":200000},"rate_limits":{"primary":{"used_percent":92.0,"window_minutes":300,"resets_at":1797763822},"secondary":{"used_percent":18.0,"window_minutes":10080,"resets_at":1798329780}}}}`
 	c.event([]byte(line))
 	afterReset := time.Unix(1797763822+60, 0)
 	snap := c.snapshot(afterReset)
-	if snap.Quota5hUsed == nil || *snap.Quota5hUsed != 0 {
-		t.Fatalf("expected expired 5h window to reset to 0, got %v", snap.Quota5hUsed)
+	if snap.Quota5hUsed != nil {
+		t.Fatalf("expected expired 5h window to be unknown, got %v", snap.Quota5hUsed)
 	}
 	if snap.QuotaWeekUsed == nil || *snap.QuotaWeekUsed != 18 {
 		t.Fatalf("expected unexpired weekly window to remain 18, got %v", snap.QuotaWeekUsed)

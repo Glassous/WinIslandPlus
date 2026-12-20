@@ -270,13 +270,14 @@ func latestCodexSession(sessionsDir string) string {
 }
 
 type codexTail struct {
-	tail  jsonlTail
-	state harness
+	quotaAt time.Time
+	tail    jsonlTail
+	state   harness
 }
 
 func (c *codexTail) attach(sessionsDir string) {
 	latest := latestCodexSession(sessionsDir)
-	if latest == c.tail.path {
+	if latest == c.tail.path && c.state.Source != "" {
 		return
 	}
 	*c = codexTail{
@@ -351,17 +352,10 @@ func (c *codexTail) event(line []byte) {
 				ModelContextWindow int64 `json:"model_context_window"`
 			} `json:"info"`
 			RateLimits *struct {
-				PlanType string `json:"plan_type"`
-				Primary  *struct {
-					UsedPercent   float64 `json:"used_percent"`
-					WindowMinutes int     `json:"window_minutes"`
-					ResetsAt      int64   `json:"resets_at"`
-				} `json:"primary"`
-				Secondary *struct {
-					UsedPercent   float64 `json:"used_percent"`
-					WindowMinutes int     `json:"window_minutes"`
-					ResetsAt      int64   `json:"resets_at"`
-				} `json:"secondary"`
+				LimitID   string       `json:"limit_id"`
+				PlanType  string       `json:"plan_type"`
+				Primary   *codexWindow `json:"primary"`
+				Secondary *codexWindow `json:"secondary"`
 			} `json:"rate_limits"`
 		} `json:"payload"`
 	}
@@ -401,28 +395,15 @@ func (c *codexTail) event(line []byte) {
 				}
 				updated = true
 			}
-			if rl := ev.Payload.RateLimits; rl != nil {
-				if rl.PlanType != "" {
+			if rl := ev.Payload.RateLimits; rl != nil && (rl.LimitID == "" || rl.LimitID == "codex") {
+				stamp := time.UnixMilli(parseRFC3339Ms(ev.Timestamp))
+				limits := codexWindows(stamp, rl.Primary, rl.Secondary)
+				if limits.hasQuota() && !stamp.Before(c.quotaAt) {
+					c.quotaAt = stamp
+					h.quotaWindows = limits
 					h.PlanType = rl.PlanType
+					updated = true
 				}
-				applyWindow := func(used float64, minutes int, resets int64) {
-					v := used
-					switch {
-					case minutes > 0 && minutes <= 600:
-						h.Quota5hUsed = &v
-						h.Quota5hReset = resets
-					case minutes >= 1440:
-						h.QuotaWeekUsed = &v
-						h.QuotaWeekReset = resets
-					}
-				}
-				if rl.Primary != nil {
-					applyWindow(rl.Primary.UsedPercent, rl.Primary.WindowMinutes, rl.Primary.ResetsAt)
-				}
-				if rl.Secondary != nil {
-					applyWindow(rl.Secondary.UsedPercent, rl.Secondary.WindowMinutes, rl.Secondary.ResetsAt)
-				}
-				updated = true
 			}
 		case "task_complete", "turn_aborted":
 			h.Stage = "done"
@@ -465,14 +446,32 @@ func (c *codexTail) pump() {
 
 func (c *codexTail) snapshot(now time.Time) harness {
 	h := snapshotHarness(c.state, c.tail.mtime, now)
-	nowSec := now.Unix()
-	if h.Quota5hUsed != nil && h.Quota5hReset > 0 && h.Quota5hReset <= nowSec {
-		zero := 0.0
-		h.Quota5hUsed = &zero
+	h.quotaWindows = h.validAt(now)
+	if now.Sub(c.quotaAt) > 10*time.Minute || c.quotaAt.After(now.Add(time.Minute)) {
+		h.quotaWindows = quotaWindows{}
+		h.PlanType = ""
 	}
-	if h.QuotaWeekUsed != nil && h.QuotaWeekReset > 0 && h.QuotaWeekReset <= nowSec {
-		zero := 0.0
-		h.QuotaWeekUsed = &zero
+	return h
+}
+
+// A token_count event may arrive between polls. Only a newer Codex event
+// for the same plan can update the account-wide API values.
+func (c *codexTail) withQuota(now time.Time, q quotaSnapshot, authModified time.Time) harness {
+	h := c.snapshot(now)
+	// A previous login can still have recent events in the same log.
+	if c.quotaAt.Before(authModified) {
+		h.quotaWindows = quotaWindows{}
+		h.PlanType = ""
+	}
+	if q.FetchedAt.IsZero() {
+		return h
+	}
+	if c.quotaAt.After(q.FetchedAt) && (q.PlanType == "" || h.PlanType == "" || h.PlanType == q.PlanType) {
+		q.overlay(h.quotaWindows)
+	}
+	h.quotaWindows = q.validAt(now)
+	if q.PlanType != "" {
+		h.PlanType = q.PlanType
 	}
 	return h
 }
@@ -507,7 +506,7 @@ type antigravityTail struct {
 
 func (g *antigravityTail) attach(brainDir string) {
 	latest := latestAntigravitySession(brainDir)
-	if latest == g.tail.path {
+	if latest == g.tail.path && g.state.Source != "" {
 		return
 	}
 	*g = antigravityTail{
@@ -633,7 +632,7 @@ type claudeTail struct {
 
 func (c *claudeTail) attach(projectsDir string) (time.Time, bool) {
 	latest, mtime := latestClaudeSession(projectsDir)
-	if latest == c.tail.path {
+	if latest == c.tail.path && c.state.Source != "" {
 		return mtime, latest != ""
 	}
 	*c = claudeTail{

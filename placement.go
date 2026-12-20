@@ -53,6 +53,7 @@ func boxRegion(r ui.Rect) mygo.Rectangle {
 	}
 	return mygo.Rectangle{X: int(r.X), Y: int(r.Y), Width: int(r.W + 1), Height: int(r.H + 1)}
 }
+
 const (
 	rowGap     float32 = 8
 	pillGap    float32 = 8
@@ -214,10 +215,17 @@ func (a *app) computeTargetsMulti(cfg config, base, lyricPillW float32, expanded
 	if openIdx >= 0 {
 		dx := clampX(center-cardWidth/2, cardWidth)
 		dy := cardY
-		if bottom {
-			dy = cardY + cardHeight - dshCardH
+		h := dshCardH
+		if sources[openIdx].quotaGroup != "" {
+			h += 21
 		}
-		out.agents[openIdx] = rect(dx, dy, cardWidth, dshCardH)
+		if sources[openIdx].otherQuota.hasQuota() {
+			h += 21
+		}
+		if bottom {
+			dy = cardY + cardHeight - h
+		}
+		out.agents[openIdx] = rect(dx, dy, cardWidth, h)
 		out.agentRads[openIdx] = 24
 		out.agentMorphs[openIdx] = 1
 	}

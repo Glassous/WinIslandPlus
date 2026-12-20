@@ -6,114 +6,154 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"path/filepath"
-	"sync"
 	"time"
 )
 
-type quotaSnapshot struct {
-	PlanType       string
-	Quota5hUsed    *float64
-	Quota5hReset   int64
-	QuotaWeekUsed  *float64
-	QuotaWeekReset int64
-	FetchedAt      time.Time
+const (
+	fiveHours = 5 * time.Hour
+	oneWeek   = 7 * 24 * time.Hour
+)
+
+// Keep the status-file contract in used percentages. Only the view converts
+// these to remaining percentages. A nil value means unknown, including after reset.
+type quotaWindows struct {
+	Quota5hUsed, QuotaWeekUsed   *float64
+	Quota5hReset, QuotaWeekReset int64
 }
 
-func (q quotaSnapshot) apply(h *harness) {
-	if h == nil {
+func (w quotaWindows) hasQuota() bool {
+	return w.Quota5hUsed != nil || w.QuotaWeekUsed != nil
+}
+
+func (w *quotaWindows) set(duration time.Duration, used *float64, reset int64) {
+	if used == nil || *used < 0 || *used > 100 || reset < 0 {
 		return
 	}
-	if q.PlanType != "" {
-		h.PlanType = q.PlanType
+	switch duration {
+	case fiveHours:
+		w.Quota5hUsed, w.Quota5hReset = used, reset
+	case oneWeek:
+		w.QuotaWeekUsed, w.QuotaWeekReset = used, reset
 	}
-	if q.Quota5hUsed != nil {
-		v := *q.Quota5hUsed
-		h.Quota5hUsed = &v
-		h.Quota5hReset = q.Quota5hReset
+}
+
+func (w quotaWindows) validAt(now time.Time) quotaWindows {
+	var out quotaWindows
+	if w.Quota5hReset == 0 || w.Quota5hReset > now.Unix() {
+		out.set(fiveHours, w.Quota5hUsed, w.Quota5hReset)
 	}
-	if q.QuotaWeekUsed != nil {
-		v := *q.QuotaWeekUsed
-		h.QuotaWeekUsed = &v
-		h.QuotaWeekReset = q.QuotaWeekReset
+	if w.QuotaWeekReset == 0 || w.QuotaWeekReset > now.Unix() {
+		out.set(oneWeek, w.QuotaWeekUsed, w.QuotaWeekReset)
 	}
+	return out
+}
+
+func (w *quotaWindows) overlay(other quotaWindows) {
+	w.set(fiveHours, other.Quota5hUsed, other.Quota5hReset)
+	w.set(oneWeek, other.QuotaWeekUsed, other.QuotaWeekReset)
+}
+
+type quotaSnapshot struct {
+	quotaWindows
+	thirdParty quotaWindows // Antigravity's shared Claude/GPT pool
+	PlanType   string
+	FetchedAt  time.Time
+}
+
+type codexWindow struct {
+	UsedPercent *float64 `json:"used_percent"`
+	Seconds     int64    `json:"limit_window_seconds"`
+	Minutes     int64    `json:"window_minutes"`
+	ResetAt     int64    `json:"reset_at"`
+	ResetsAt    int64    `json:"resets_at"`
+	ResetAfter  *int64   `json:"reset_after_seconds"`
+}
+
+func codexWindows(now time.Time, windows ...*codexWindow) quotaWindows {
+	var q quotaWindows
+	for _, w := range windows {
+		if w == nil {
+			continue
+		}
+		duration := time.Duration(w.Seconds) * time.Second
+		if w.Seconds == 0 {
+			duration = time.Duration(w.Minutes) * time.Minute
+		}
+		reset := w.ResetAt
+		if reset == 0 {
+			reset = w.ResetsAt
+		}
+		if reset == 0 && w.ResetAfter != nil {
+			reset = now.Unix() + *w.ResetAfter
+		}
+		q.set(duration, w.UsedPercent, reset)
+	}
+	return q
 }
 
 func parseCodexWhamUsage(body []byte) (quotaSnapshot, bool) {
 	var resp struct {
 		PlanType  string `json:"plan_type"`
-		RateLimit *struct {
-			PrimaryWindow *struct {
-				UsedPercent        *float64 `json:"used_percent"`
-				LimitWindowSeconds int      `json:"limit_window_seconds"`
-				ResetAt            int64    `json:"reset_at"`
-			} `json:"primary_window"`
-			SecondaryWindow *struct {
-				UsedPercent        *float64 `json:"used_percent"`
-				LimitWindowSeconds int      `json:"limit_window_seconds"`
-				ResetAt            int64    `json:"reset_at"`
-			} `json:"secondary_window"`
+		RateLimit struct {
+			Primary   *codexWindow `json:"primary_window"`
+			Secondary *codexWindow `json:"secondary_window"`
 		} `json:"rate_limit"`
 	}
-	if json.Unmarshal(body, &resp) != nil || resp.RateLimit == nil {
+	if json.Unmarshal(body, &resp) != nil {
 		return quotaSnapshot{}, false
 	}
 	q := quotaSnapshot{PlanType: resp.PlanType, FetchedAt: time.Now()}
-	apply := func(pct *float64, secs int, resetAt int64) {
-		if pct == nil {
-			return
-		}
-		v := *pct
-		switch {
-		case secs > 0 && secs <= 36000:
-			q.Quota5hUsed = &v
-			q.Quota5hReset = resetAt
-		case secs >= 86400:
-			q.QuotaWeekUsed = &v
-			q.QuotaWeekReset = resetAt
-		}
+	q.quotaWindows = codexWindows(q.FetchedAt, resp.RateLimit.Primary, resp.RateLimit.Secondary)
+	return q, q.hasQuota()
+}
+
+func quotaReset(s string) int64 {
+	if s == "" {
+		return 0
 	}
-	if w := resp.RateLimit.PrimaryWindow; w != nil {
-		apply(w.UsedPercent, w.LimitWindowSeconds, w.ResetAt)
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		return -1
 	}
-	if w := resp.RateLimit.SecondaryWindow; w != nil {
-		apply(w.UsedPercent, w.LimitWindowSeconds, w.ResetAt)
-	}
-	if q.Quota5hUsed == nil && q.QuotaWeekUsed == nil {
-		return quotaSnapshot{}, false
-	}
-	return q, true
+	return t.Unix()
 }
 
 func parseClaudeOAuthUsage(body []byte) (quotaSnapshot, bool) {
+	type window struct {
+		Utilization *float64 `json:"utilization"`
+		ResetsAt    string   `json:"resets_at"`
+	}
 	var resp struct {
-		FiveHour *struct {
-			Utilization *float64 `json:"utilization"`
-			ResetsAt    string   `json:"resets_at"`
-		} `json:"five_hour"`
-		SevenDay *struct {
-			Utilization *float64 `json:"utilization"`
-			ResetsAt    string   `json:"resets_at"`
-		} `json:"seven_day"`
+		FiveHour window `json:"five_hour"`
+		SevenDay window `json:"seven_day"`
 	}
 	if json.Unmarshal(body, &resp) != nil {
 		return quotaSnapshot{}, false
 	}
 	q := quotaSnapshot{FetchedAt: time.Now()}
-	if resp.FiveHour != nil && resp.FiveHour.Utilization != nil {
-		v := *resp.FiveHour.Utilization
-		q.Quota5hUsed = &v
-		q.Quota5hReset = parseRFC3339Ms(resp.FiveHour.ResetsAt) / 1000
+	q.set(fiveHours, resp.FiveHour.Utilization, quotaReset(resp.FiveHour.ResetsAt))
+	q.set(oneWeek, resp.SevenDay.Utilization, quotaReset(resp.SevenDay.ResetsAt))
+	return q, q.hasQuota()
+}
+
+// Do not forward account headers or local daemon tokens on redirects.
+var quotaClient = newQuotaClient()
+
+func requestQuota(client *http.Client, req *http.Request, parse func([]byte) (quotaSnapshot, bool)) (quotaSnapshot, int, bool) {
+	resp, err := client.Do(req)
+	if err != nil {
+		return quotaSnapshot{}, 0, false
 	}
-	if resp.SevenDay != nil && resp.SevenDay.Utilization != nil {
-		v := *resp.SevenDay.Utilization
-		q.QuotaWeekUsed = &v
-		q.QuotaWeekReset = parseRFC3339Ms(resp.SevenDay.ResetsAt) / 1000
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return quotaSnapshot{}, resp.StatusCode, false
 	}
-	if q.Quota5hUsed == nil && q.QuotaWeekUsed == nil {
-		return quotaSnapshot{}, false
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	if err != nil {
+		return quotaSnapshot{}, resp.StatusCode, false
 	}
-	return q, true
+	q, ok := parse(body)
+	return q, resp.StatusCode, ok
 }
 
 func fetchCodexQuota(ctx context.Context, client *http.Client, authPath string) (quotaSnapshot, int, bool) {
@@ -135,20 +175,7 @@ func fetchCodexQuota(ctx context.Context, client *http.Client, authPath string) 
 	if auth.Tokens.AccountID != "" {
 		req.Header.Set("ChatGPT-Account-Id", auth.Tokens.AccountID)
 	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return quotaSnapshot{}, 0, false
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return quotaSnapshot{}, resp.StatusCode, false
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
-	if err != nil {
-		return quotaSnapshot{}, resp.StatusCode, false
-	}
-	q, ok := parseCodexWhamUsage(body)
-	return q, resp.StatusCode, ok
+	return requestQuota(client, req, parseCodexWhamUsage)
 }
 
 func fetchClaudeQuota(ctx context.Context, client *http.Client, credPath string) (quotaSnapshot, int, bool) {
@@ -167,117 +194,77 @@ func fetchClaudeQuota(ctx context.Context, client *http.Client, credPath string)
 	req.Header.Set("Authorization", "Bearer "+cred.ClaudeAiOauth.AccessToken)
 	req.Header.Set("anthropic-beta", "oauth-2025-04-20")
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := client.Do(req)
-	if err != nil {
-		return quotaSnapshot{}, 0, false
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return quotaSnapshot{}, resp.StatusCode, false
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
-	if err != nil {
-		return quotaSnapshot{}, resp.StatusCode, false
-	}
-	q, ok := parseClaudeOAuthUsage(body)
-	return q, resp.StatusCode, ok
+	return requestQuota(client, req, parseClaudeOAuthUsage)
 }
 
-type quotaCache struct {
-	mu      sync.RWMutex
-	codex   *quotaSnapshot
-	claude  *quotaSnapshot
-	nextCdx time.Time
-	nextCld time.Time
-	busyCdx bool
-	busyCld bool
-	client  *http.Client
+type quotaFetch func(context.Context, *http.Client, string) (quotaSnapshot, int, bool)
+
+type quotaResult struct {
+	snapshot quotaSnapshot
+	status   int
+	ok       bool
 }
 
-func newQuotaCache() *quotaCache {
-	return &quotaCache{
-		client: &http.Client{Timeout: 8 * time.Second},
+// The monitor owns the poller. A worker can only publish into its own
+// buffered channel, so a response from a previous login can be discarded.
+type quotaPoller struct {
+	cached   quotaSnapshot
+	next     time.Time
+	modified time.Time
+	pending  <-chan quotaResult
+}
+
+func (p *quotaPoller) refresh(ctx context.Context, now time.Time, path string, interval time.Duration, fetch quotaFetch) quotaSnapshot {
+	var modified time.Time
+	if info, err := os.Stat(path); err == nil {
+		modified = info.ModTime()
 	}
+	if !modified.Equal(p.modified) {
+		*p = quotaPoller{modified: modified}
+	}
+	select {
+	case result := <-p.pending:
+		p.pending = nil
+		p.accept(result, now, interval)
+	default:
+	}
+	if modified.IsZero() {
+		return quotaSnapshot{}
+	}
+	if p.pending == nil && !now.Before(p.next) {
+		ch := make(chan quotaResult, 1)
+		p.pending = ch
+		go func() {
+			q, status, ok := fetch(ctx, quotaClient, path)
+			ch <- quotaResult{q, status, ok}
+		}()
+	}
+	q := p.cached
+	if now.Sub(q.FetchedAt) > 2*interval {
+		return quotaSnapshot{}
+	}
+	q.quotaWindows = q.validAt(now)
+	q.thirdParty = q.thirdParty.validAt(now)
+	return q
 }
 
-func (qc *quotaCache) maybeRefreshCodex(ctx context.Context, userProfile string) {
-	now := time.Now()
-	qc.mu.Lock()
-	if qc.busyCdx || now.Before(qc.nextCdx) {
-		qc.mu.Unlock()
+func (p *quotaPoller) accept(r quotaResult, now time.Time, interval time.Duration) {
+	p.next = now.Add(interval)
+	if !r.ok {
+		switch r.status {
+		case http.StatusTooManyRequests:
+			p.next = now.Add(max(5*time.Minute, 2*interval))
+		case http.StatusUnauthorized, http.StatusForbidden, http.StatusOK:
+			p.cached = quotaSnapshot{}
+		}
 		return
 	}
-	qc.busyCdx = true
-	qc.mu.Unlock()
-
-	authPath := filepath.Join(userProfile, ".codex", "auth.json")
-	go func() {
-		q, status, ok := fetchCodexQuota(ctx, qc.client, authPath)
-		qc.mu.Lock()
-		defer qc.mu.Unlock()
-		qc.busyCdx = false
-		if ok {
-			cp := q
-			qc.codex = &cp
-			qc.nextCdx = time.Now().Add(60 * time.Second)
-			return
+	p.cached = r.snapshot
+	for _, w := range []quotaWindows{p.cached.quotaWindows, p.cached.thirdParty} {
+		for _, reset := range []int64{w.Quota5hReset, w.QuotaWeekReset} {
+			if t := time.Unix(reset, 0); t.After(now) && t.Before(p.next) {
+				p.next = t
+			}
 		}
-		if status == http.StatusTooManyRequests {
-			qc.nextCdx = time.Now().Add(5 * time.Minute)
-		} else if _, err := os.Stat(authPath); err != nil {
-			qc.nextCdx = time.Now().Add(5 * time.Minute)
-		} else {
-			qc.nextCdx = time.Now().Add(2 * time.Minute)
-		}
-	}()
-}
-
-func (qc *quotaCache) maybeRefreshClaude(ctx context.Context, userProfile string) {
-	now := time.Now()
-	qc.mu.Lock()
-	if qc.busyCld || now.Before(qc.nextCld) {
-		qc.mu.Unlock()
-		return
 	}
-	qc.busyCld = true
-	qc.mu.Unlock()
-
-	credPath := filepath.Join(userProfile, ".claude", ".credentials.json")
-	go func() {
-		q, status, ok := fetchClaudeQuota(ctx, qc.client, credPath)
-		qc.mu.Lock()
-		defer qc.mu.Unlock()
-		qc.busyCld = false
-		if ok {
-			cp := q
-			qc.claude = &cp
-			qc.nextCld = time.Now().Add(5 * time.Minute)
-			return
-		}
-		if status == http.StatusTooManyRequests {
-			qc.nextCld = time.Now().Add(10 * time.Minute)
-		} else {
-			qc.nextCld = time.Now().Add(5 * time.Minute)
-		}
-	}()
-}
-
-func (qc *quotaCache) getCodex() *quotaSnapshot {
-	qc.mu.RLock()
-	defer qc.mu.RUnlock()
-	if qc.codex == nil {
-		return nil
-	}
-	cp := *qc.codex
-	return &cp
-}
-
-func (qc *quotaCache) getClaude() *quotaSnapshot {
-	qc.mu.RLock()
-	defer qc.mu.RUnlock()
-	if qc.claude == nil {
-		return nil
-	}
-	cp := *qc.claude
-	return &cp
 }

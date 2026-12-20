@@ -40,6 +40,18 @@
 - 也支持通过状态文件 `%LOCALAPPDATA%\WinIslandPlus\dsh-status.json`（首选）或 `%USERPROFILE%\.dsh\winisland-status.json`（备选）写入自定义阶段、成本与余额；超过 120 秒未更新时回退到自动探测结果。可在设置中关闭探测。
 - 字段约定与可选的 `scripts\dsh-status.ps1` 写入器见 [docs/dsh-status.md](docs/dsh-status.md)。
 
+### AI 剩余额度
+
+在设置的「AI 状态岛」中将「折叠显示」设为「额度 (5h/周)」，即可查看 5 小时和一周两个周期的**剩余百分比**。切换到其他折叠模式后，展开卡片仍可查看额度。缺失或已到重置时间但尚未更新的值显示为 `--`。
+
+| 服务 | 额度来源 | 正常刷新间隔 |
+| --- | --- | --- |
+| Codex（ChatGPT 登录） | 用本地登录凭据查询 Codex 账户额度，两次查询之间可用更新的会话记录补充 | 30 秒 |
+| Antigravity | 从本机运行中的 Hub 读取 Gemini 和 Claude/GPT 两组额度。折叠时按最近会话模型选择，无法识别时优先显示 Gemini，展开可查看两组 | 1 分钟 |
+| Claude Code | 用本地 Claude OAuth 登录凭据查询账户的 5 小时和整周额度 | 5 分钟 |
+
+仅在启用对应工具并检测到它活跃时查询。Codex 和 Claude 的 HTTPS 请求优先使用 `HTTPS_PROXY`，未设置时读取 Windows 手动代理。Antigravity 直接连接本机，需要客户端支持 `RetrieveUserQuotaSummary`。使用 API Key 或没有可用订阅额度时，服务可能不返回这些数据。
+
 ### 窗口与系统集成
 
 - **原生无框窗口**：透明、置顶、不抢焦点（`WS_EX_NOACTIVATE`）、不占用任务栏；通过 `SetWindowRgn` 为岛体裁剪圆角区域，岛外区域点击穿透。

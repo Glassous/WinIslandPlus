@@ -61,12 +61,13 @@ type harness struct {
 	Stage, StageLabel, Tool, Model, Provider, AuthMode string
 	InputTokens, OutputTokens, CacheReadTokens         int64
 	ContextUsed, ContextWindow                         int64
-	Quota5hUsed, QuotaWeekUsed                         *float64
-	Quota5hReset, QuotaWeekReset                       int64
-	PlanType                                           string
-	Balance, SessionCost                               *float64
-	Currency, BalanceCurrency                          string
-	UpdatedAtMs                                        int64
+	quotaWindows
+	quotaGroup, otherGroup    string
+	otherQuota                quotaWindows
+	PlanType                  string
+	Balance, SessionCost      *float64
+	Currency, BalanceCurrency string
+	UpdatedAtMs               int64
 }
 
 func formatCompactTokens(n int64) string {
@@ -100,20 +101,29 @@ func (h harness) contextLong() string {
 	return fmt.Sprintf("上下文 %s", formatCompactTokens(h.ContextUsed))
 }
 
-func formatPct(v *float64) string {
-	if v == nil {
+func remainingPct(used *float64) string {
+	if used == nil || *used < 0 || *used > 100 {
 		return "--"
 	}
-	return fmt.Sprintf("%.0f%%", *v)
+	left := 100 - *used
+	if left > 0 && left <= 0.5 {
+		return "<1%"
+	}
+	if left < 100 && left >= 99.5 {
+		return ">99%"
+	}
+	return fmt.Sprintf("%.0f%%", left)
 }
 
-// Always returns both 5h and weekly limits together.
-func (h harness) quotaShort() string {
-	return fmt.Sprintf("5h %s · 周 %s", formatPct(h.Quota5hUsed), formatPct(h.QuotaWeekUsed))
+func (w quotaWindows) quotaShort() string {
+	return fmt.Sprintf("剩余 5h %s · 周 %s", remainingPct(w.Quota5hUsed), remainingPct(w.QuotaWeekUsed))
 }
 
-func (h harness) hasQuota() bool {
-	return h.Quota5hUsed != nil || h.QuotaWeekUsed != nil
+func (w quotaWindows) mostUsed() *float64 {
+	if w.Quota5hUsed == nil || (w.QuotaWeekUsed != nil && *w.QuotaWeekUsed > *w.Quota5hUsed) {
+		return w.QuotaWeekUsed
+	}
+	return w.Quota5hUsed
 }
 
 func quotaColor(v *float64, fallback ui.Color) ui.Color {
@@ -134,6 +144,9 @@ func (h harness) pillMetrics(mode string) (primary, secondary string) {
 	case agentModes[1]: // 上下文长度
 		return h.contextShort(), ""
 	case agentModes[2]: // 额度 (5h/周)
+		if h.quotaGroup != "" {
+			return h.quotaGroup + " " + h.quotaShort(), ""
+		}
 		return h.quotaShort(), ""
 	case agentModes[3]: // 精简图标
 		return "", ""
@@ -150,7 +163,10 @@ func agentPillWidth(mode string, h *harness) float32 {
 		}
 		return 88
 	case agentModes[2]: // 额度 (5h/周)
-		return 144
+		if h != nil && h.Source == sourceAntigravity {
+			return 238
+		}
+		return 176
 	case agentModes[3]: // 精简图标
 		return 48
 	default: // 状态与用量
@@ -260,6 +276,7 @@ func statusFileAt(paths []string, source string, now time.Time) *harness {
 		if now.UnixMilli()-h.UpdatedAtMs > 120000 {
 			return nil
 		}
+		h.quotaWindows = h.validAt(now)
 		return &h
 	}
 	return nil
@@ -455,16 +472,10 @@ func mergeStatus(override *harness, base harness) *harness {
 	if override.ContextWindow == 0 && base.ContextWindow > 0 {
 		override.ContextWindow = base.ContextWindow
 	}
-	if override.Quota5hUsed == nil && base.Quota5hUsed != nil {
-		v := *base.Quota5hUsed
-		override.Quota5hUsed = &v
-		override.Quota5hReset = base.Quota5hReset
-	}
-	if override.QuotaWeekUsed == nil && base.QuotaWeekUsed != nil {
-		v := *base.QuotaWeekUsed
-		override.QuotaWeekUsed = &v
-		override.QuotaWeekReset = base.QuotaWeekReset
-	}
+	// Explicit status files override only the windows they actually provide.
+	base.overlay(override.quotaWindows)
+	override.quotaWindows = base.quotaWindows
+	override.quotaGroup, override.otherGroup, override.otherQuota = base.quotaGroup, base.otherGroup, base.otherQuota
 	if override.PlanType == "" {
 		override.PlanType = base.PlanType
 	}
@@ -493,9 +504,21 @@ func (a *app) monitorHarness() {
 	go func() {
 		userProfile := os.Getenv("USERPROFILE")
 		dshHome := filepath.Join(userProfile, ".dsh")
-		codexDir := filepath.Join(userProfile, ".codex", "sessions")
-		agyDir := filepath.Join(userProfile, ".gemini", "antigravity", "brain")
-		claudeDir := filepath.Join(userProfile, ".claude", "projects")
+		codexHome := os.Getenv("CODEX_HOME")
+		if codexHome == "" {
+			codexHome = filepath.Join(userProfile, ".codex")
+		}
+		codexDir := filepath.Join(codexHome, "sessions")
+		codexAuth := filepath.Join(codexHome, "auth.json")
+		agyHome := filepath.Join(userProfile, ".gemini", "antigravity")
+		agyDir := filepath.Join(agyHome, "brain")
+		agyDaemonDir := filepath.Join(agyHome, "daemon")
+		claudeHome := os.Getenv("CLAUDE_CONFIG_DIR")
+		if claudeHome == "" {
+			claudeHome = filepath.Join(userProfile, ".claude")
+		}
+		claudeDir := filepath.Join(claudeHome, "projects")
+		claudeCred := filepath.Join(claudeHome, ".credentials.json")
 
 		var dec *zstd.Decoder
 		if cfg.DshEnabled {
@@ -511,7 +534,7 @@ func (a *app) monitorHarness() {
 		var cldSession claudeTail
 		var cldMtime time.Time
 		var cldHasFile bool
-		qc := newQuotaCache()
+		var cdxQuota, agyQuota, cldQuota quotaPoller
 
 		var scan time.Time
 		var flags agentFlags
@@ -529,16 +552,19 @@ func (a *app) monitorHarness() {
 					cdxSession.attach(codexDir)
 				} else {
 					cdxSession = codexTail{}
+					cdxQuota = quotaPoller{}
 				}
 				if cfg.AntigravityEnabled && flags.antigravity {
 					agySession.attach(agyDir)
 				} else {
 					agySession = antigravityTail{}
+					agyQuota = quotaPoller{}
 				}
 				if cfg.ClaudeEnabled {
 					cldMtime, cldHasFile = cldSession.attach(claudeDir)
 					if !flags.claude && !(cldHasFile && now.Sub(cldMtime) <= 120*time.Second) {
 						cldSession = claudeTail{}
+						cldQuota = quotaPoller{}
 					}
 				} else {
 					cldSession = claudeTail{}
@@ -565,12 +591,9 @@ func (a *app) monitorHarness() {
 			if cfg.CodexEnabled {
 				ov := statusFileAt([]string{filepath.Join(root, "codex-status.json")}, sourceCodex, now)
 				if flags.codex {
-					qc.maybeRefreshCodex(ctx, userProfile)
+					q := cdxQuota.refresh(ctx, now, codexAuth, 30*time.Second, fetchCodexQuota)
 					cdxSession.pump()
-					base := cdxSession.snapshot(now)
-					if q := qc.getCodex(); q != nil {
-						q.apply(&base)
-					}
+					base := cdxSession.withQuota(now, q, cdxQuota.modified)
 					sources = append(sources, mergeStatus(ov, base))
 				} else if ov != nil {
 					sources = append(sources, ov)
@@ -581,7 +604,13 @@ func (a *app) monitorHarness() {
 				ov := statusFileAt([]string{filepath.Join(root, "antigravity-status.json")}, sourceAntigravity, now)
 				if flags.antigravity {
 					agySession.pump()
-					sources = append(sources, mergeStatus(ov, agySession.snapshot(now)))
+					q := agyQuota.refresh(ctx, now, agyDaemonDir, time.Minute, fetchAntigravityQuota)
+					base := agySession.snapshot(now)
+					if ov != nil && ov.Model != "" {
+						base.Model = ov.Model
+					}
+					base.applyAntigravityQuota(q)
+					sources = append(sources, mergeStatus(ov, base))
 				} else if ov != nil {
 					sources = append(sources, ov)
 				}
@@ -591,14 +620,12 @@ func (a *app) monitorHarness() {
 				ov := statusFileAt([]string{filepath.Join(root, "claude-status.json")}, sourceClaude, now)
 				claudeActive := flags.claude || (cldHasFile && now.Sub(cldMtime) <= 120*time.Second)
 				if claudeActive {
-					qc.maybeRefreshClaude(ctx, userProfile)
+					q := cldQuota.refresh(ctx, now, claudeCred, 5*time.Minute, fetchClaudeQuota)
 					if cldSession.tail.path != "" {
 						cldSession.pump()
 					}
 					base := cldSession.snapshot(now)
-					if q := qc.getClaude(); q != nil {
-						q.apply(&base)
-					}
+					base.quotaWindows = q.quotaWindows
 					sources = append(sources, mergeStatus(ov, base))
 				} else if ov != nil {
 					sources = append(sources, ov)
@@ -673,7 +700,7 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph floa
 			if primary != "" {
 				tc := white.Alpha(alpha)
 				if mode == agentModes[2] {
-					tc = quotaColor(h.Quota5hUsed, white).Alpha(alpha)
+					tc = quotaColor(h.mostUsed(), white).Alpha(alpha)
 				}
 				p.Text(px, cy-8, primary, 11.5, tc)
 			}
@@ -741,10 +768,28 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph floa
 			}
 			p.Text(x, qy, ctxStr, 11, ui.Hex("#a8a8b2").Alpha(alpha))
 
-			q5 := h.quotaShort()
-			qw := measure(p, q5, 11)
-			qc := quotaColor(h.Quota5hUsed, ui.Hex("#a8a8b2"))
-			p.Text(r.X+r.W-16-qw, qy, q5, 11, qc.Alpha(alpha))
+			drawQuota := func(label string, w quotaWindows, y float32) {
+				if label != "" {
+					p.Text(x, y, label, 11, dim.Alpha(alpha))
+				}
+				color := ui.Hex("#a8a8b2")
+				right := r.X + r.W - 16
+				week := "周 " + remainingPct(w.QuotaWeekUsed)
+				short := "剩余 5h " + remainingPct(w.Quota5hUsed)
+				weekX := right - measure(p, week, 11)
+				sep := " · "
+				sepX := weekX - measure(p, sep, 11)
+				p.Text(weekX, y, week, 11, quotaColor(w.QuotaWeekUsed, color).Alpha(alpha))
+				p.Text(sepX, y, sep, 11, color.Alpha(alpha))
+				p.Text(sepX-measure(p, short, 11), y, short, 11, quotaColor(w.Quota5hUsed, color).Alpha(alpha))
+			}
+			if h.quotaGroup != "" {
+				qy += 21
+			}
+			drawQuota(h.quotaGroup, h.quotaWindows, qy)
+			if h.otherQuota.hasQuota() {
+				drawQuota(h.otherGroup, h.otherQuota, qy+21)
+			}
 		}
 	})
 }
