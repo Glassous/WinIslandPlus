@@ -21,7 +21,20 @@ try {
     New-Item -Path '.\release' -ItemType Directory -Force | Out-Null
     go build -trimpath -ldflags '-s -w -H windowsgui' -o .\release\WinIslandPlus-MyGo.exe .
     if ($LASTEXITCODE) { throw 'Build failed. Close the running portable copy before rebuilding.' }
-    Get-Item -LiteralPath '.\release\WinIslandPlus-MyGo.exe'
+
+    # Stage payload and build graphical installer/uninstaller package.
+    $payloadDir = '.\cmd\setup\payload'
+    New-Item -Path $payloadDir -ItemType Directory -Force | Out-Null
+    Copy-Item -LiteralPath '.\release\WinIslandPlus-MyGo.exe' -Destination (Join-Path $payloadDir 'WinIslandPlus.exe') -Force
+    Copy-Item -LiteralPath '.\assets\icon.png' -Destination (Join-Path $payloadDir 'icon.png') -Force
+    Copy-Item -LiteralPath '.\icon_windows_amd64.syso' -Destination '.\cmd\setup\icon_windows_amd64.syso' -Force
+
+    go vet -tags setup_bundle ./cmd/setup
+    if ($LASTEXITCODE) { throw 'Setup go vet failed.' }
+    go build -tags setup_bundle -trimpath -ldflags '-s -w -H windowsgui' -o .\release\WinIslandPlus-Setup.exe ./cmd/setup
+    if ($LASTEXITCODE) { throw 'Setup build failed.' }
+
+    Get-Item -LiteralPath '.\release\WinIslandPlus-MyGo.exe', '.\release\WinIslandPlus-Setup.exe'
 } finally {
     $env:CGO_ENABLED = $previous
     Pop-Location
