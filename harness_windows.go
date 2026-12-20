@@ -1601,35 +1601,36 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph floa
 					p.Text(banner.X+8, banner.Y+8, promptText, 10.5, white.Alpha(0.94*alpha))
 				})
 
-				by := banner.Y + 26
+				by := banner.Y + 25
 				remText := fmt.Sprintf("%ds", max(0, int(math.Ceil(rem.Seconds()))))
-				p.Text(banner.X+8, by+3, remText+" 后交回原窗口", 9.5, ui.Hex("#d9b478").Alpha(alpha))
+				p.Text(banner.X+8, by+3.5, remText+" 后交回原窗口", 9.5, ui.Hex("#d9b478").Alpha(0.88*alpha))
 
-				// Right-aligned Allow / Deny / Original Window buttons
+				// Right-aligned Allow / Deny / Original Window translucent glass pills.
 				btnDefs := []struct {
-					kind, label string
-					bg, fg      ui.Color
-					w           float32
+					kind, label               string
+					bg, hoverBg, border, fg   ui.Color
+					hoverBorder               ui.Color
+					w                         float32
 				}{
-					{"allow", "允许", ui.Hex("#2dd4a0"), ui.Hex("#072219"), 44},
-					{"deny", "拒绝", ui.Hex("#ff6b6b"), ui.Hex("#2a0909"), 44},
-					{"fallback", "原窗口", white.Alpha(0.14), white, 50},
+					{"allow", "允许", ui.Hex("#34d399").Alpha(0.14), ui.Hex("#34d399").Alpha(0.24), ui.Hex("#34d399").Alpha(0.28), ui.Hex("#86f3ca"), ui.Hex("#34d399").Alpha(0.46), 46},
+					{"deny", "拒绝", ui.Hex("#f87171").Alpha(0.13), ui.Hex("#f87171").Alpha(0.22), ui.Hex("#f87171").Alpha(0.26), ui.Hex("#fca5a5"), ui.Hex("#f87171").Alpha(0.44), 46},
+					{"fallback", "原窗口", white.Alpha(0.06), white.Alpha(0.12), white.Alpha(0.09), ui.Hex("#dcdce4"), white.Alpha(0.18), 52},
 				}
 				curRight := banner.X + banner.W - 8
 				for idx := len(btnDefs) - 1; idx >= 0; idx-- {
 					bd := btnDefs[idx]
-					br := rect(curRight-bd.w, by, bd.w, 19)
+					br := rect(curRight-bd.w, by, bd.w, 20)
 					hover := a.hoverHit != "" && a.hoverHit == bd.kind+"|"+pending.ID
-					bgA := alpha
+					fillCol, strokeCol := bd.bg, bd.border
+					fgCol := bd.fg
 					if hover {
-						bgA = min(1, alpha+0.15)
+						fillCol, strokeCol = bd.hoverBg, bd.hoverBorder
+						fgCol = fgCol.MixOklab(white, 0.25)
 					}
-					p.Fill(br, bd.bg.Alpha(bgA), 5)
-					if hover {
-						p.Stroke(br, white.Alpha(0.35*alpha), 5, 1)
-					}
+					p.Fill(br, fillCol.Alpha(alpha), 10)
+					p.Stroke(br, strokeCol.Alpha(alpha), 10, 1)
 					lw := measure(p, bd.label, 10)
-					p.Text(br.X+(br.W-lw)/2, br.Y+2.5, bd.label, 10, bd.fg.Alpha(alpha))
+					p.Text(br.X+(br.W-lw)/2, br.Y+3, bd.label, 10, fgCol.Alpha(alpha))
 					hits = append(hits, agentActionHit{kind: bd.kind, source: h.Source, id: pending.ID, rect: br})
 					curRight -= bd.w + 5
 				}
@@ -1754,16 +1755,18 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph floa
 				y += 20
 			}
 
-			// Action Toolbar (non-focus-stealing inline buttons!)
-			y += 6
+			// Action Dock (unified obsidian glass footer with borderless ghost actions)
+			showSessions := a.sessionsMenuOpen == h.Source && len(h.Sessions) > 1
+			y += 13
 			type tbBtn struct{ kind, label string }
 			var btns []tbBtn
 			btns = append(btns, tbBtn{"focus", "跳转"})
 			if h.Cwd != "" {
 				btns = append(btns, tbBtn{"folder", "目录"})
 			}
+			copied := now.Before(a.copiedUntil)
 			copyLbl := "复制"
-			if now.Before(a.copiedUntil) {
+			if copied {
 				copyLbl = "已复制"
 			}
 			btns = append(btns, tbBtn{"copy", copyLbl})
@@ -1774,78 +1777,176 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph floa
 				btns = append(btns, tbBtn{"prompt", "追问"})
 			}
 			if len(h.Sessions) > 1 {
-				lbl := fmt.Sprintf("会话 %d", len(h.Sessions))
-				if a.sessionsMenuOpen == h.Source {
-					lbl += " ▾"
-				}
-				btns = append(btns, tbBtn{"sessions", lbl})
+				btns = append(btns, tbBtn{"sessions", fmt.Sprintf("会话%d", len(h.Sessions))})
 			}
 			if (h.Stage == "waiting" || h.Stage == "error" || h.Stage == "done") && pending == nil {
 				btns = append(btns, tbBtn{"dismiss", "忽略"})
 			}
 
-			const tbFont, tbH, tbGap, tbPad = float32(11.5), float32(28), float32(5), float32(9)
+			n := len(btns)
+			tbFont := float32(10.5)
+			iconSz := float32(10.5)
+			iconGap := float32(3.5)
+			if n >= 7 {
+				tbFont = 10
+				iconSz = 9.5
+				iconGap = 2.5
+			}
+			const (
+				tbH     = float32(32)
+				dockPad = float32(3)
+				dockGap = float32(2)
+				dockRad = float32(10)
+				btnRad  = float32(7.5)
+				chevW   = float32(9.5)
+			)
 			tbY := y
-			textTotal := float32(0)
-			for _, b := range btns {
-				textTotal += measure(p, b.label, tbFont)
-			}
-			pad := tbPad
-			if n := len(btns); n > 0 {
-				if avail := innerW - tbGap*float32(n-1) - textTotal; avail/float32(n) < pad {
-					pad = max(float32(4), avail/float32(n))
-				}
-			}
-			bxCur := x
-			for _, b := range btns {
+			dockRect := rect(x, tbY, innerW, tbH)
+			p.FillGradient(dockRect, ui.LinearGradient{
+				Angle: 180,
+				Oklab: true,
+				Stops: []ui.GradientStop{
+					{Color: white.Alpha(0.044 * alpha), At: 0},
+					{Color: white.Alpha(0.024 * alpha), At: 1},
+				},
+			}, dockRad)
+			p.Stroke(dockRect, white.Alpha(0.055*alpha), dockRad, 1)
+
+			textWidths := make([]float32, n)
+			contentWidths := make([]float32, n)
+			totalContent := float32(0)
+			for i, b := range btns {
 				tw := measure(p, b.label, tbFont)
-				bw := tw + pad*2
-				if bxCur+bw > rightEdge {
-					break
+				textWidths[i] = tw
+				cw := iconSz + iconGap + tw
+				if b.kind == "sessions" {
+					cw += chevW
 				}
-				br := rect(bxCur, tbY, bw, tbH)
+				contentWidths[i] = cw
+				totalContent += cw
+			}
+			slotInnerW := innerW - dockPad*2 - dockGap*float32(max(0, n-1))
+			extraPerBtn := float32(0)
+			showIcons := true
+			if n > 0 {
+				extraPerBtn = (slotInnerW - totalContent) / float32(n)
+				if extraPerBtn < 3 {
+					showIcons = false
+					totalContent = 0
+					for i, b := range btns {
+						cw := textWidths[i]
+						if b.kind == "sessions" {
+							cw += chevW
+						}
+						contentWidths[i] = cw
+						totalContent += cw
+					}
+					extraPerBtn = max(0, (slotInnerW-totalContent)/float32(n))
+				}
+			}
+			bxCur := dockRect.X + dockPad
+			for i, b := range btns {
+				bw := contentWidths[i] + extraPerBtn
+				br := rect(bxCur, dockRect.Y+dockPad, bw, tbH-dockPad*2)
 				hk := b.kind + "|" + h.Source
-				active := (b.kind == "sessions" && a.sessionsMenuOpen == h.Source) || (b.kind == "copy" && now.Before(a.copiedUntil))
+				isPrimary := b.kind == "focus"
+				isDismiss := b.kind == "dismiss"
+				isCopied := b.kind == "copy" && copied
+				isSessOpen := b.kind == "sessions" && showSessions
 				hover := a.hoverHit == hk
-				topCol, botCol := white.Alpha(0.11*alpha), white.Alpha(0.055*alpha)
-				strokeCol := white.Alpha(0.10 * alpha)
-				tc := ui.Hex("#dcdce4")
-				if active {
-					topCol, botCol = mint.Alpha(0.30*alpha), mint.Alpha(0.13*alpha)
-					strokeCol = mint.Alpha(0.45 * alpha)
-					tc = ui.Hex("#eafff8")
-				} else if hover {
-					topCol, botCol = white.Alpha(0.21*alpha), white.Alpha(0.11*alpha)
-					strokeCol = white.Alpha(0.26 * alpha)
-					tc = white
+
+				// Surface & foreground colors melted harmoniously into obsidian #09090b.
+				var bgTop, bgBot, strokeCol ui.Color
+				hasBg, hasStroke := false, false
+				tc := ui.Hex("#aeaeba")
+				ic := ui.Hex("#9a9aa8")
+				if isDismiss {
+					tc = ui.Hex("#8c8c98")
+					ic = ui.Hex("#80808c")
 				}
-				p.FillGradient(br, ui.LinearGradient{
-					Angle: 180,
-					Stops: []ui.GradientStop{
-						{Color: topCol, At: 0},
-						{Color: botCol, At: 1},
-					},
-				}, 8)
-				p.Stroke(br, strokeCol, 8, 1)
-				p.Text(br.X+(bw-tw)/2, br.Y+6, b.label, tbFont, tc.Alpha(alpha))
+				switch {
+				case isCopied:
+					hasBg, hasStroke = true, true
+					bgTop, bgBot = mint.Alpha(0.14*alpha), mint.Alpha(0.09*alpha)
+					strokeCol = mint.Alpha(0.20 * alpha)
+					tc, ic = ui.Hex("#a6f3d8"), mint
+				case isSessOpen:
+					hasBg, hasStroke = true, true
+					bgTop, bgBot = white.Alpha(0.125*alpha), white.Alpha(0.085*alpha)
+					strokeCol = white.Alpha(0.10 * alpha)
+					tc, ic = white, ui.Hex("#e4e4ec")
+				case isPrimary && hover:
+					hasBg, hasStroke = true, true
+					bgTop, bgBot = white.Alpha(0.155*alpha), white.Alpha(0.105*alpha)
+					strokeCol = white.Alpha(0.11 * alpha)
+					tc, ic = white, white
+				case isPrimary:
+					hasBg, hasStroke = true, true
+					bgTop, bgBot = white.Alpha(0.088*alpha), white.Alpha(0.056*alpha)
+					strokeCol = white.Alpha(0.065 * alpha)
+					tc, ic = ui.Hex("#ededf3"), ui.Hex("#d4d4de")
+				case hover && isDismiss:
+					hasBg = true
+					bgTop, bgBot = white.Alpha(0.085*alpha), white.Alpha(0.06*alpha)
+					tc, ic = ui.Hex("#e8e8f0"), ui.Hex("#d8d8e2")
+				case hover:
+					hasBg = true
+					bgTop, bgBot = white.Alpha(0.105*alpha), white.Alpha(0.072*alpha)
+					tc, ic = white, ui.Hex("#ececf4")
+				}
+				if hasBg {
+					p.FillGradient(br, ui.LinearGradient{
+						Angle: 180,
+						Oklab: true,
+						Stops: []ui.GradientStop{
+							{Color: bgTop, At: 0},
+							{Color: bgBot, At: 1},
+						},
+					}, btnRad)
+				}
+				if hasStroke {
+					p.Stroke(br, strokeCol, btnRad, 1)
+				}
+
+				cw := contentWidths[i]
+				startX := br.X + (bw-cw)/2
+				cyMid := br.Y + br.H/2 - 0.3
+				if showIcons {
+					iconKind := b.kind
+					if isCopied {
+						iconKind = "check"
+					}
+					drawActionIcon(p, iconKind, startX+iconSz/2, cyMid, ic.Alpha(alpha))
+					startX += iconSz + iconGap
+				}
+				textY := br.Y + (br.H-tbFont)/2 - 1.5
+				p.Text(startX, textY, b.label, tbFont, tc.Alpha(alpha))
+				if b.kind == "sessions" {
+					drawChevron(p, startX+textWidths[i]+chevW/2+1.2, cyMid+0.4, showSessions, ic.Alpha(alpha))
+				}
 				hits = append(hits, agentActionHit{kind: b.kind, source: h.Source, id: h.SessionID, rect: br})
-				bxCur += bw + tbGap
+				bxCur += bw + dockGap
 			}
-			if now.Before(a.toastUntil) && a.toastMsg != "" {
+			y += tbH + 6
+
+			// Compact status feedback toast (never dropped even when toolbar is full).
+			if now.Before(a.toastUntil) && a.toastMsg != "" && !showSessions {
 				tw := measure(p, a.toastMsg, 9.5)
-				if bxCur+tw+4 <= rightEdge {
-					p.Text(rightEdge-tw, tbY+7, a.toastMsg, 9.5, mint.Alpha(alpha))
-				}
+				dotSz := float32(4.5)
+				tot := dotSz + 4.5 + tw
+				tx := x + (innerW-tot)/2
+				ty := tbY + tbH + 3
+				p.Fill(rect(tx, ty+3.5, dotSz, dotSz), mint.Alpha(0.9*alpha), dotSz/2)
+				p.Text(tx+dotSz+4.5, ty, a.toastMsg, 9.5, ui.Hex("#b8f3df").Alpha(0.92*alpha))
 			}
-			y += tbH + 8
 
 			// Inline multi-session switcher list (when toggled open)
-			if a.sessionsMenuOpen == h.Source && len(h.Sessions) > 1 {
+			if showSessions {
 				maxRows := min(4, len(h.Sessions))
 				boxH := float32(maxRows)*22 + 6
 				listBox := rect(x, y+1, innerW, boxH)
-				p.Fill(listBox, white.Alpha(0.04*alpha), 7)
-				p.Stroke(listBox, white.Alpha(0.07*alpha), 7, 1)
+				p.Fill(listBox, white.Alpha(0.035*alpha), dockRad)
+				p.Stroke(listBox, white.Alpha(0.055*alpha), dockRad, 1)
 				ry := listBox.Y + 3
 				for i := 0; i < maxRows; i++ {
 					s := h.Sessions[i]
@@ -1853,16 +1954,16 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph floa
 					hk := "select_session|" + s.ID
 					selected := s.ID != "" && s.ID == h.SessionID
 					if selected {
-						p.Fill(rowR, white.Alpha(0.09*alpha), 5)
+						p.Fill(rowR, white.Alpha(0.085*alpha), 7)
 					} else if a.hoverHit == hk {
-						p.Fill(rowR, white.Alpha(0.06*alpha), 5)
+						p.Fill(rowR, white.Alpha(0.06*alpha), 7)
 					}
-					p.Fill(rect(rowR.X+6, rowR.Y+7, 6, 6), stageColor(s.Stage).Alpha(alpha), 3)
+					p.Fill(rect(rowR.X+7, rowR.Y+7, 6, 6), stageColor(s.Stage).Alpha(alpha), 3)
 					rel := formatRelativeTime(s.UpdatedAtMs, now)
 					relW := measure(p, rel, 9.5)
-					p.Text(rowR.X+rowR.W-6-relW, rowR.Y+3.5, rel, 9.5, dim.Alpha(alpha))
-					p.Clip(rect(rowR.X+16, rowR.Y+2, max(0, rowR.W-28-relW), 16), 0, func() {
-						p.Text(rowR.X+16, rowR.Y+3, s.Title, 10, white.Alpha((0.78+0.2*b2f(selected))*alpha))
+					p.Text(rowR.X+rowR.W-7-relW, rowR.Y+3.5, rel, 9.5, dim.Alpha(alpha))
+					p.Clip(rect(rowR.X+18, rowR.Y+2, max(0, rowR.W-31-relW), 16), 0, func() {
+						p.Text(rowR.X+18, rowR.Y+3, s.Title, 10, white.Alpha((0.76+0.22*b2f(selected))*alpha))
 					})
 					hits = append(hits, agentActionHit{kind: "select_session", source: h.Source, id: s.ID, rect: rowR})
 					ry += 22
@@ -1871,6 +1972,87 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph floa
 		}
 	})
 	return hits
+}
+
+func drawActionIcon(p *ui.Painter, kind string, cx, cy float32, c ui.Color) {
+	const sw float32 = 1.15
+	switch kind {
+	case "focus":
+		// Crisp external-arrow glyph (diagonal arrow exiting top-right).
+		var box ui.Path
+		box.MoveTo(cx+0.5, cy-3.6).LineTo(cx-2.4, cy-3.6).QuadTo(cx-3.8, cy-3.6, cx-3.8, cy-2.2).
+			LineTo(cx-3.8, cy+2.4).QuadTo(cx-3.8, cy+3.8, cx-2.4, cy+3.8).
+			LineTo(cx+2.2, cy+3.8).QuadTo(cx+3.6, cy+3.8, cx+3.6, cy+2.4).LineTo(cx+3.6, cy-0.5)
+		box.Cap(ui.RoundCap).Join(ui.RoundJoin)
+		p.StrokePath(&box, sw, c)
+		var arr ui.Path
+		arr.MoveTo(cx-0.4, cy+0.4).LineTo(cx+3.8, cy-3.8)
+		arr.MoveTo(cx+1.2, cy-3.8).LineTo(cx+3.8, cy-3.8).LineTo(cx+3.8, cy-1.2)
+		arr.Cap(ui.RoundCap).Join(ui.RoundJoin)
+		p.StrokePath(&arr, sw, c)
+	case "folder":
+		var f ui.Path
+		f.MoveTo(cx-4.2, cy-2.1).QuadTo(cx-4.2, cy-3.4, cx-2.9, cy-3.4).
+			LineTo(cx-1.0, cy-3.4).LineTo(cx+0.2, cy-2.1).
+			LineTo(cx+2.9, cy-2.1).QuadTo(cx+4.2, cy-2.1, cx+4.2, cy-0.8).
+			LineTo(cx+4.2, cy+2.3).QuadTo(cx+4.2, cy+3.6, cx+2.9, cy+3.6).
+			LineTo(cx-2.9, cy+3.6).QuadTo(cx-4.2, cy+3.6, cx-4.2, cy+2.3).Close()
+		f.Cap(ui.RoundCap).Join(ui.RoundJoin)
+		p.StrokePath(&f, sw, c)
+	case "copy":
+		var back ui.Path
+		back.MoveTo(cx-2.4, cy+1.0).LineTo(cx-2.4, cy-2.6).QuadTo(cx-2.4, cy-3.6, cx-1.4, cy-3.6).
+			LineTo(cx+1.8, cy-3.6)
+		back.Cap(ui.RoundCap).Join(ui.RoundJoin)
+		p.StrokePath(&back, sw, c.Alpha(0.72))
+		p.Stroke(rect(cx-0.9, cy-1.8, 4.7, 5.5), c, 1.3, sw)
+	case "check":
+		var ck ui.Path
+		ck.MoveTo(cx-3.4, cy+0.2).LineTo(cx-1.0, cy+2.7).LineTo(cx+3.6, cy-2.5)
+		ck.Cap(ui.RoundCap).Join(ui.RoundJoin)
+		p.StrokePath(&ck, sw+0.2, c)
+	case "refresh":
+		strokeArc(p, cx, cy, 3.4, -45, 290, sw, c)
+		var tip ui.Path
+		tip.MoveTo(cx+1.6, cy-4.0).LineTo(cx+2.4, cy-2.3).LineTo(cx+4.1, cy-2.8)
+		tip.Cap(ui.RoundCap).Join(ui.RoundJoin)
+		p.StrokePath(&tip, sw, c)
+	case "prompt":
+		var b ui.Path
+		b.MoveTo(cx-2.8, cy-3.5).LineTo(cx+2.8, cy-3.5).QuadTo(cx+4.1, cy-3.5, cx+4.1, cy-2.2).
+			LineTo(cx+4.1, cy+1.0).QuadTo(cx+4.1, cy+2.3, cx+2.8, cy+2.3).
+			LineTo(cx-0.8, cy+2.3).LineTo(cx-2.8, cy+3.9).LineTo(cx-2.8, cy+2.3).
+			QuadTo(cx-4.1, cy+2.3, cx-4.1, cy+1.0).LineTo(cx-4.1, cy-2.2).
+			QuadTo(cx-4.1, cy-3.5, cx-2.8, cy-3.5).Close()
+		b.Cap(ui.RoundCap).Join(ui.RoundJoin)
+		p.StrokePath(&b, sw, c)
+	case "sessions":
+		var l ui.Path
+		l.MoveTo(cx-4.0, cy-1.8).LineTo(cx, cy-3.9).LineTo(cx+4.0, cy-1.8).LineTo(cx, cy+0.3).Close()
+		l.Cap(ui.RoundCap).Join(ui.RoundJoin)
+		p.StrokePath(&l, sw, c)
+		var l2 ui.Path
+		l2.MoveTo(cx-3.8, cy+1.2).LineTo(cx, cy+3.3).LineTo(cx+3.8, cy+1.2)
+		l2.Cap(ui.RoundCap).Join(ui.RoundJoin)
+		p.StrokePath(&l2, sw, c.Alpha(0.78))
+	case "dismiss":
+		var x ui.Path
+		x.MoveTo(cx-2.9, cy-2.9).LineTo(cx+2.9, cy+2.9)
+		x.MoveTo(cx+2.9, cy-2.9).LineTo(cx-2.9, cy+2.9)
+		x.Cap(ui.RoundCap)
+		p.StrokePath(&x, sw, c)
+	}
+}
+
+func drawChevron(p *ui.Painter, cx, cy float32, up bool, c ui.Color) {
+	var ch ui.Path
+	if up {
+		ch.MoveTo(cx-2.4, cy+1.0).LineTo(cx, cy-1.4).LineTo(cx+2.4, cy+1.0)
+	} else {
+		ch.MoveTo(cx-2.4, cy-1.2).LineTo(cx, cy+1.2).LineTo(cx+2.4, cy-1.2)
+	}
+	ch.Cap(ui.RoundCap).Join(ui.RoundJoin)
+	p.StrokePath(&ch, 1.15, c)
 }
 
 func b2f(b bool) float32 {

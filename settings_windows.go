@@ -401,7 +401,7 @@ func (a *app) preferences(c *ui.Context, d *draft) {
 				card(func() {
 					row("折叠显示", func() { ui.Select(c, &d.cfg.AgentMode, agentModes).Width(160) })
 					agentToggle(sourceDsh, "DeepSeek Harness", &d.cfg.DshEnabled)
-					agentToggle(sourceCodex, "Codex (ChatGPT Work)", &d.cfg.CodexEnabled)
+					agentToggle(sourceCodex, "Codex", &d.cfg.CodexEnabled)
 					agentToggle(sourceAntigravity, "Antigravity", &d.cfg.AntigravityEnabled)
 					agentToggle(sourceClaude, "Claude Code", &d.cfg.ClaudeEnabled)
 					for _, agent := range desktopAgents {

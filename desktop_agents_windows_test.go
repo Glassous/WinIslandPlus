@@ -24,7 +24,7 @@ func TestDesktopRegistry(t *testing.T) {
 	for _, tc := range []struct{ name, id, label string }{
 		{"Cursor.exe", sourceGrok, "Grok Build"}, {"Grok Build.exe", sourceGrok, "Grok Build"},
 		{"WorkBuddy-app.exe", sourceWorkBuddy, "WorkBuddy CN"},
-		{"CodeBuddy CN.exe", sourceCodeBuddy, "WorkBuddy Code"}, {"CodeBuddy.exe", sourceCodeBuddy, "WorkBuddy Code"},
+		{"CodeBuddy CN.exe", sourceCodeBuddy, "WorkBuddy Code CN"}, {"CodeBuddy.exe", sourceCodeBuddy, "WorkBuddy Code CN"},
 		{"Trae CN.exe", sourceTrae, "Trae CN"}, {"Qoder CN.exe", sourceQoder, "Qoder CN"},
 		{"Qoder CN IDE.exe", sourceQoder, "Qoder CN"},
 		{"OpenCode.exe", sourceOpenCode, "OpenCode"}, {"ZCode.exe", sourceZCode, "ZCode"},

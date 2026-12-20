@@ -32,7 +32,7 @@ func hookTargets() []hookTarget {
 		{ID: sourceCodex, Label: "Codex", Path: filepath.Join(codexHome, "hooks.json"), Mode: "settings", Note: "接入后需在 Codex 内运行 /hooks 确认一次", CanAllow: true},
 		{ID: sourceGrok, Label: "Cursor (Grok Build)", Path: filepath.Join(home, ".cursor", "hooks.json"), Mode: "cursor", Note: "支持命令执行前允许/拒绝", CanAllow: true},
 		{ID: sourceQoder, Label: "Qoder CN", Path: filepath.Join(home, ".qoder-cn", "settings.json"), Mode: "settings", Note: "支持岛内允许/拒绝与完成提醒", CanAllow: true},
-		{ID: sourceCodeBuddy, Label: "WorkBuddy Code", Path: filepath.Join(home, ".codebuddy", "settings.json"), Mode: "settings", Note: "支持岛内允许/拒绝与完成提醒", CanAllow: true},
+		{ID: sourceCodeBuddy, Label: "WorkBuddy Code CN", Path: filepath.Join(home, ".codebuddy", "settings.json"), Mode: "settings", Note: "支持岛内允许/拒绝与完成提醒", CanAllow: true},
 		{ID: sourceAntigravity, Label: "Antigravity", Path: filepath.Join(home, ".gemini", "config", "hooks.json"), Mode: "agy", Note: "仅实时状态与提醒（不替代原生弹窗）", CanAllow: false},
 	}
 }

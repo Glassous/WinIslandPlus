@@ -22,7 +22,7 @@ type desktopAgent struct {
 var desktopAgents = []desktopAgent{
 	{sourceGrok, "Grok Build", "grok-build", []string{"cursor.exe", "grok build.exe", "grokbuild.exe"}, func(c *config) *bool { return &c.GrokBuildEnabled }},
 	{sourceWorkBuddy, "WorkBuddy CN", "workbuddy", []string{"workbuddy-app.exe", "workbuddy.exe"}, func(c *config) *bool { return &c.WorkBuddyEnabled }},
-	{sourceCodeBuddy, "WorkBuddy Code", "codebuddy", []string{"codebuddy cn.exe", "codebuddy.exe", "codebuddycn.exe"}, func(c *config) *bool { return &c.CodeBuddyEnabled }},
+	{sourceCodeBuddy, "WorkBuddy Code CN", "codebuddy", []string{"codebuddy cn.exe", "codebuddy.exe", "codebuddycn.exe"}, func(c *config) *bool { return &c.CodeBuddyEnabled }},
 	{sourceTrae, "Trae CN", "trae", []string{"trae cn.exe", "traecn.exe"}, func(c *config) *bool { return &c.TraeEnabled }},
 	{sourceQoder, "Qoder CN", "qoder", []string{"qoder cn.exe", "qoder cn ide.exe", "qodercn.exe"}, func(c *config) *bool { return &c.QoderEnabled }},
 	{sourceOpenCode, "OpenCode", "opencode", []string{"opencode.exe", "opencode desktop.exe"}, func(c *config) *bool { return &c.OpenCodeEnabled }},
