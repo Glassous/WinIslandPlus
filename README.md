@@ -1,6 +1,6 @@
-# WinIslandPlus · MyGo 版
+# WinIslandPlus
 
-面向 Windows 11 的原生桌面灵动岛。MyGo 版使用 Go 与 [MyGo](https://github.com/egoist/mygo) 负责界面、窗口和系统集成，直接接入 Windows 系统媒体会话（SMTC），单个可执行文件即可运行，不依赖 WebView2、浏览器运行时或前端构建链。
+面向 Windows 11 的原生桌面灵动岛，使用 Go 与 [MyGo](https://github.com/egoist/mygo) 实现界面、窗口与系统集成。直接接入 Windows 系统媒体会话（SMTC），单个可执行文件即可运行，不依赖 WebView2、浏览器运行时或前端构建链。
 
 <p align="center">
   <img src="docs/island-pill.png" width="49%" alt="胶囊态：屏幕顶部居中的黑色胶囊" />
