@@ -8,16 +8,57 @@ import (
 )
 
 var (
-	user32     = windows.NewLazySystemDLL("user32.dll")
-	gdi32      = windows.NewLazySystemDLL("gdi32.dll")
-	getDPI     = user32.NewProc("GetDpiForWindow")
-	getStyle   = user32.NewProc("GetWindowLongPtrW")
-	setStyle   = user32.NewProc("SetWindowLongPtrW")
-	setRegion  = user32.NewProc("SetWindowRgn")
-	makeRegion = gdi32.NewProc("CreateRoundRectRgn")
-	combine    = gdi32.NewProc("CombineRgn")
-	freeRegion = gdi32.NewProc("DeleteObject")
+	user32           = windows.NewLazySystemDLL("user32.dll")
+	gdi32            = windows.NewLazySystemDLL("gdi32.dll")
+	getDPI           = user32.NewProc("GetDpiForWindow")
+	getStyle         = user32.NewProc("GetWindowLongPtrW")
+	setStyle         = user32.NewProc("SetWindowLongPtrW")
+	setRegion        = user32.NewProc("SetWindowRgn")
+	getWindowRect    = user32.NewProc("GetWindowRect")
+	getCursorPos     = user32.NewProc("GetCursorPos")
+	getAsyncKeyState = user32.NewProc("GetAsyncKeyState")
+	makeRegion       = gdi32.NewProc("CreateRoundRectRgn")
+	combine          = gdi32.NewProc("CombineRgn")
+	freeRegion       = gdi32.NewProc("DeleteObject")
 )
+
+type winRect struct {
+	Left, Top, Right, Bottom int32
+}
+
+type winPoint struct {
+	X, Y int32
+}
+
+func mouseButtonsDown() bool {
+	l, _, _ := getAsyncKeyState.Call(0x01) // VK_LBUTTON
+	r, _, _ := getAsyncKeyState.Call(0x02) // VK_RBUTTON
+	return (l&0x8000) != 0 || (r&0x8000) != 0
+}
+
+func cursorOutsideRects(hwnd uintptr, r1, r2 mygo.Rectangle) bool {
+	var wr winRect
+	if ok, _, _ := getWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&wr))); ok == 0 {
+		return false
+	}
+	var pt winPoint
+	if ok, _, _ := getCursorPos.Call(uintptr(unsafe.Pointer(&pt))); ok == 0 {
+		return false
+	}
+	dpi, _, _ := getDPI.Call(hwnd)
+	if dpi == 0 {
+		dpi = 96
+	}
+	scale := float64(dpi) / 96.0
+	localX := float64(pt.X-wr.Left) / scale
+	localY := float64(pt.Y-wr.Top) / scale
+	inRect := func(r mygo.Rectangle) bool {
+		return r.Width > 0 && r.Height > 0 &&
+			localX >= float64(r.X)-2 && localX <= float64(r.X+r.Width)+2 &&
+			localY >= float64(r.Y)-2 && localY <= float64(r.Y+r.Height)+2
+	}
+	return !inRect(r1) && !inRect(r2)
+}
 
 func (a *app) prepare() {
 	h := a.win.NativeHandle()
@@ -33,16 +74,19 @@ func (a *app) prepare() {
 func (a *app) shape() {
 	h := a.win.NativeHandle()
 	dpi, _, _ := getDPI.Call(h)
+	if dpi == 0 {
+		dpi = 96
+	}
 	px := func(v int) uintptr { return uintptr(math.Round(float64(v) * float64(dpi) / 96)) }
-	makeRound := func(r mygo.Rectangle) uintptr {
-		if r.Width == 0 {
+	makeRound := func(r mygo.Rectangle, rad float32) uintptr {
+		if r.Width <= 0 || r.Height <= 0 {
 			return 0
 		}
-		diameter := px(min(56, r.Height))
+		diameter := px(int(math.Round(float64(min(float32(r.Height), rad*2)))))
 		region, _, _ := makeRegion.Call(px(r.X), px(r.Y), px(r.X+r.Width)+1, px(r.Y+r.Height)+1, diameter, diameter)
 		return region
 	}
-	region, other := makeRound(a.region), makeRound(a.sideRegion)
+	region, other := makeRound(a.region, a.regionRadius), makeRound(a.sideRegion, a.sideRadius)
 	if region == 0 {
 		region = other
 	} else if other != 0 {

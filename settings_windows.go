@@ -165,7 +165,15 @@ func (a *app) openSettings() {
 	if a.loadErr != nil {
 		d.warning = "配置读取失败，保存将重建试用版配置"
 	}
-	a.settings = mygo.NewWindow(mygo.WindowOptions{Title: "WinIslandPlus  ·  MyGo 设置", Width: 446, Height: 676, DisableResize: true, Content: ui.View(func(c *ui.Context) { a.preferences(c, d) })})
+	a.settings = mygo.NewWindow(mygo.WindowOptions{
+		Title:          "WinIslandPlus 设置",
+		Width:          464,
+		Height:         690,
+		DisableResize:  true,
+		TitleBarStyle:  mygo.TitleBarHidden,
+		TitleBarHeight: 40,
+		Content:        ui.View(func(c *ui.Context) { a.preferences(c, d) }),
+	})
 	a.settings.OnFocus(func() {
 		if d.auto == d.wasAuto {
 			if state, e := startup(); e == nil {
@@ -220,9 +228,37 @@ func (a *app) preferences(c *ui.Context, d *draft) {
 		d.player = a.cfg.playerOffset(t)
 		d.song = a.cfg.songOffset(t)
 	}
+	dark := c.Theme().Dark
+	pageBg := ui.Hex("#f3f3f3")
+	cardBg := ui.Hex("#fbfbfb")
+	cardStroke := ui.RGBA(0, 0, 0, 0.06)
+	footerBg := ui.Hex("#f6f6f6")
+	textPrimary := ui.Hex("#1b1b1b")
+	textSecondary := ui.RGBA(0, 0, 0, 0.61)
+	badgeBg := ui.RGBA(0, 0, 0, 0.06)
+	warnColor := ui.Hex("#b45309")
+	if dark {
+		pageBg = ui.Hex("#202020")
+		cardBg = ui.Hex("#2c2c2c")
+		cardStroke = ui.RGBA(255, 255, 255, 0.07)
+		footerBg = ui.Hex("#272727")
+		textPrimary = ui.Hex("#ffffff")
+		textSecondary = ui.RGBA(255, 255, 255, 0.72)
+		badgeBg = ui.RGBA(255, 255, 255, 0.09)
+		warnColor = ui.Hex("#fbbf24")
+	}
+
+	c.Root().Background(pageBg)
+
+	section := func(title string) {
+		ui.Text(c, title).FontSize(12).Bold().TextColor(textSecondary).Padding(8, 4, 2, 4)
+	}
+	card := func(body func()) {
+		ui.Column(c).FillWidth().Background(cardBg).Border(1, cardStroke).Radius(8).Padding(12, 16).Gap(10).Children(body)
+	}
 	row := func(label string, body func()) {
-		ui.Row(c).FillWidth().Height(29).AlignItems(ui.Center).Gap(8).Children(func() {
-			ui.Text(c, label).FontSize(14)
+		ui.Row(c).FillWidth().Height(30).AlignItems(ui.Center).Gap(10).Children(func() {
+			ui.Text(c, label).FontSize(13.5).TextColor(textPrimary)
 			ui.Spacer(c)
 			body()
 		})
@@ -230,77 +266,115 @@ func (a *app) preferences(c *ui.Context, d *draft) {
 	toggle := func(label string, v *bool) { row(label, func() { ui.Switch(c, v) }) }
 	offset := func(label string, n *int) {
 		row(label, func() {
-			if ui.Button(c, "－").Width(46).Disabled(t.title == "").Clicked() {
+			if ui.Button(c, "－").Width(40).Disabled(t.title == "").Clicked() {
 				*n = max(-5000, *n-100)
 			}
-			if ui.Button(c, fmt.Sprintf("%+d ms", *n)).Width(104).Disabled(t.title == "").Clicked() {
+			if ui.Button(c, fmt.Sprintf("%+d ms", *n)).Width(92).Disabled(t.title == "").Clicked() {
 				*n = 0
 			}
-			if ui.Button(c, "＋").Width(46).Disabled(t.title == "").Clicked() {
+			if ui.Button(c, "＋").Width(40).Disabled(t.title == "").Clicked() {
 				*n = min(5000, *n+100)
 			}
 		})
 	}
-	ui.Column(c).Fill().Padding(22).Gap(7).Children(func() {
-		ui.Text(c, "灵动岛  ·  设置打开时可拖动定位").Bold().FontSize(16)
-		oldPlacement, oldStyle, oldWidth := d.cfg.Placement, d.cfg.Style, d.cfg.PillWidth
-		row("显示内容", func() { ui.Select(c, &d.cfg.Style, styles).Width(154) })
-		row("屏幕位置", func() { ui.Select(c, &d.cfg.Placement, placements).Width(154) })
-		row("胶囊尺寸", func() {
-			ui.Slider(c, &d.cfg.PillWidth, 60, 96).Width(154)
-			ui.Text(c, fmt.Sprintf("%.0f", d.cfg.PillWidth))
-		})
-		if oldPlacement != d.cfg.Placement || oldWidth != d.cfg.PillWidth || oldStyle != d.cfg.Style {
-			a.place()
-			a.win.Invalidate()
-		}
-		toggle("DeepSeek Harness", &d.cfg.DshEnabled)
-		toggle("开机启动", &d.auto)
-		toggle("没有媒体时仍显示", &d.cfg.Persistent)
-		toggle("暂停时收起", &d.cfg.PauseCollapse)
-		row("自动收起", func() {
-			if d.cfg.IdleCollapse {
-				ui.Slider(c, &d.cfg.IdleSeconds, 2, 60).Width(132)
-				ui.Text(c, fmt.Sprintf("%.0f 秒", d.cfg.IdleSeconds))
+
+	bar := c.TitleBar()
+	titleH := max(bar.Height, 40)
+
+	ui.Column(c).Fill().Background(pageBg).Children(func() {
+		// Integrated draggable title bar blending seamlessly into the settings window.
+		ui.Row(c).FillWidth().Height(titleH).Padding(0, bar.Right+12, 0, bar.Left+18).AlignItems(ui.Center).Gap(8).Background(pageBg).DragWindow().Children(func() {
+			if a.logo != nil {
+				ui.Image(c, a.logo).Width(18).Height(18).Radius(4)
 			}
-			ui.Switch(c, &d.cfg.IdleCollapse)
-		})
-		ui.Text(c, "歌词").Bold().FontSize(19)
-		toggle("在线匹配歌词", &d.cfg.Online)
-		toggle("逐字高亮", &d.cfg.Highlight)
-		offset("播放器偏移", &d.player)
-		offset("本曲偏移", &d.song)
-		note := "正值提前，负值延后，点击数值归零"
-		if d.warning != "" {
-			note = d.warning
-		}
-		ui.Text(c, note).FontSize(12)
-		ui.Spacer(c)
-		ui.Row(c).FillWidth().Gap(9).AlignItems(ui.Center).Children(func() {
-			if ui.Button(c, "刷新歌词").Disabled(t.title == "").Clicked() {
-				a.lookup(true)
-			}
+			ui.Text(c, "WinIslandPlus 设置").FontSize(13).Bold().TextColor(textPrimary)
+			ui.Row(c).Background(badgeBg).Radius(4).Padding(2, 6).Children(func() {
+				ui.Text(c, "MyGo").FontSize(10.5).TextColor(textSecondary)
+			})
 			ui.Spacer(c)
-			if ui.Button(c, "取消").Clicked() {
-				a.settings.Close()
-				return
-			}
-			if ui.Button(c, "保存").Clicked() {
-				d.cfg.Offset = copyOffsets(a.cfg.Offset)
-				if t.title != "" {
-					if d.player != a.cfg.playerOffset(t) {
-						d.cfg.Offset[t.player] = d.player
-					}
-					if d.song != a.cfg.songOffset(t) {
-						d.cfg.Offset[t.song()] = d.song
-					}
+			ui.Text(c, "打开时可拖动灵动岛").FontSize(11).TextColor(textSecondary)
+		})
+
+		// Scrollable grouped card content
+		ui.Scroll(c).FillWidth().Grow(1).Children(func() {
+			ui.Column(c).FillWidth().Padding(4, 20, 14, 20).Gap(6).Children(func() {
+				oldPlacement, oldStyle, oldWidth := d.cfg.Placement, d.cfg.Style, d.cfg.PillWidth
+
+				section("常规与外观")
+				card(func() {
+					row("显示内容", func() { ui.Select(c, &d.cfg.Style, styles).Width(160) })
+					row("屏幕位置", func() { ui.Select(c, &d.cfg.Placement, placements).Width(160) })
+					row("胶囊尺寸", func() {
+						ui.Slider(c, &d.cfg.PillWidth, 60, 96).Width(134)
+						ui.Text(c, fmt.Sprintf("%.0f", d.cfg.PillWidth)).FontSize(12).TextColor(textSecondary).Width(22)
+					})
+					toggle("DeepSeek Harness", &d.cfg.DshEnabled)
+					toggle("开机启动", &d.auto)
+				})
+				if oldPlacement != d.cfg.Placement || oldWidth != d.cfg.PillWidth || oldStyle != d.cfg.Style {
+					a.place()
+					a.win.Invalidate()
 				}
-				if e := a.save(d); e != nil {
-					d.warning = e.Error()
+
+				section("交互行为")
+				card(func() {
+					toggle("没有媒体时仍显示", &d.cfg.Persistent)
+					toggle("暂停时收起", &d.cfg.PauseCollapse)
+					row("自动收起", func() {
+						if d.cfg.IdleCollapse {
+							ui.Slider(c, &d.cfg.IdleSeconds, 2, 60).Width(110)
+							ui.Text(c, fmt.Sprintf("%.0f 秒", d.cfg.IdleSeconds)).FontSize(12).TextColor(textSecondary).Width(36)
+						}
+						ui.Switch(c, &d.cfg.IdleCollapse)
+					})
+				})
+
+				section("歌词设置")
+				card(func() {
+					toggle("在线匹配歌词", &d.cfg.Online)
+					toggle("逐字高亮", &d.cfg.Highlight)
+					offset("播放器偏移", &d.player)
+					offset("本曲偏移", &d.song)
+					note := "正值提前，负值延后，点击数值归零"
+					noteColor := textSecondary
+					if d.warning != "" {
+						note = d.warning
+						noteColor = warnColor
+					}
+					ui.Text(c, note).FontSize(11.5).TextColor(noteColor).Padding(2, 0, 0, 0)
+				})
+			})
+		})
+
+		// Pinned bottom action bar with subtle top divider.
+		ui.Column(c).FillWidth().Background(footerBg).Children(func() {
+			ui.Row(c).FillWidth().Height(1).Background(cardStroke)
+			ui.Row(c).FillWidth().Padding(12, 20).Gap(8).AlignItems(ui.Center).Children(func() {
+				if ui.Button(c, "刷新歌词").Disabled(t.title == "").Clicked() {
+					a.lookup(true)
+				}
+				ui.Spacer(c)
+				if ui.Button(c, "取消").Clicked() {
+					a.settings.Close()
 					return
 				}
-				a.settings.Close()
-			}
+				if ui.PrimaryButton(c, "保存").Clicked() {
+					d.cfg.Offset = copyOffsets(a.cfg.Offset)
+					if t.title != "" {
+						if d.player != a.cfg.playerOffset(t) {
+							d.cfg.Offset[t.player] = d.player
+						}
+						if d.song != a.cfg.songOffset(t) {
+							d.cfg.Offset[t.song()] = d.song
+						}
+					}
+					if e := a.save(d); e != nil {
+						d.warning = e.Error()
+						return
+					}
+					a.settings.Close()
+				}
+			})
 		})
 	})
 }

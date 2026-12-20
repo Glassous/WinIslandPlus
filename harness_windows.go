@@ -270,7 +270,7 @@ func (a *app) monitorHarness() {
 	}
 	if !a.cfg.DshEnabled {
 		a.dsh = nil
-		a.dshOpen = false
+		a.setExpanded(a.expanded, false)
 		a.visibility()
 		return
 	}
@@ -321,8 +321,8 @@ func (a *app) monitorHarness() {
 					return
 				}
 				a.dsh = h
-				if h == nil {
-					a.dshOpen = false
+				if h == nil && a.dshOpen {
+					a.setExpanded(a.expanded, false)
 				}
 				a.visibility()
 			})
@@ -338,28 +338,66 @@ func (a *app) monitorHarness() {
 		}
 	}()
 }
-func (a *app) drawHarness(p *ui.Painter) {
-	h, r := a.dsh, a.dshRect
-	if h == nil {
+func (a *app) drawHarness(p *ui.Painter, r ui.Rect, radius, morph float32) {
+	h := a.dsh
+	if h == nil || r.W <= 1 || r.H <= 1 {
 		return
 	}
-	radius := min(r.H/2, 25)
-	p.Fill(r, black, radius)
-	p.Clip(r, radius, func() {
-		x, y := r.X+15, r.Y+9
+	rad := min(r.H/2, radius)
+	p.Fill(r, black, rad)
+	p.Clip(r, rad, func() {
 		dot := mint
 		if h.Stage == "waiting" {
 			dot = ui.Hex("#ffbf70")
+		} else if h.Stage == "done" {
+			dot = ui.Hex("#7dd3fc")
 		}
-		p.Fill(rect(x, y+5, 8, 8), dot, 4)
-		p.Text(x+17, y, h.label(), 13, white)
-		p.Text(x+94, y, fmt.Sprintf("%d tokens", h.tokens()), 12, dim)
-		if !a.dshOpen {
-			return
+		// Compact pill layer (fades out as morph increases).
+		if morph < 0.7 {
+			alpha := max(0, min(1, 1-morph/0.55))
+			px, py := r.X+13, r.Y+(r.H-16)/2
+			p.Fill(rect(px, py+4, 8, 8), dot.Alpha(alpha), 4)
+			p.Text(px+15, py-1, h.label(), 12.5, white.Alpha(alpha))
+			shortTok := fmt.Sprintf("%dk", h.tokens()/1000)
+			if h.tokens() < 1000 {
+				shortTok = fmt.Sprintf("%d", h.tokens())
+			}
+			tw := measure(p, shortTok, 11)
+			if r.W > 96 {
+				p.Text(r.X+r.W-tw-12, py, shortTok, 11, dim.Alpha(alpha))
+			}
 		}
-		p.Text(x, y+30, "DeepSeek Harness", 17, white)
-		p.Text(x, y+59, strings.TrimSpace(h.Tool+"  "+h.Model), 13, mint)
-		p.Text(x, y+88, fmt.Sprintf("输入 %d    输出 %d    缓存 %d", h.InputTokens, h.OutputTokens, h.CacheReadTokens), 12, dim)
-		p.Text(x, y+116, h.money(), 13, white)
+		// Compact 88px expanded card layer (fades in as morph approaches 1).
+		if morph > 0.3 {
+			alpha := max(0, min(1, (morph-0.3)/0.5))
+			x, y := r.X+18, r.Y+16
+			// Header row: status dot + stage + optional tool chip
+			p.Fill(rect(x, y+6, 10, 10), dot.Alpha(alpha), 5)
+			title := h.label()
+			p.Text(x+18, y, title, 15.5, white.Alpha(alpha))
+			tw := measure(p, title, 15.5)
+			if h.Tool != "" {
+				toolW := min(132, measure(p, h.Tool, 10.5)+12)
+				chip := rect(x+26+tw, y+2, toolW, 18)
+				p.Fill(chip, white.Alpha(0.09*alpha), 5)
+				p.Clip(chip, 5, func() {
+					p.Text(chip.X+6, chip.Y+2, h.Tool, 10.5, ui.Hex("#c4c4ca").Alpha(alpha))
+				})
+			} else if h.Model != "" {
+				p.Text(x+26+tw, y+3, h.Model, 11.5, ui.Hex("#6e6e76").Alpha(alpha))
+			}
+			// Metrics row
+			by := y + 32
+			metrics := fmt.Sprintf("输入 %d · 输出 %d · 缓存 %d", h.InputTokens, h.OutputTokens, h.CacheReadTokens)
+			p.Text(x+18, by, metrics, 11.5, dim.Alpha(alpha))
+			if money := h.money(); money != "" {
+				mw := measure(p, money, 11.5)
+				if x+18+measure(p, metrics, 11.5)+16+mw < r.X+r.W-16 {
+					p.Text(r.X+r.W-18-mw, by, money, 11.5, white.Alpha(0.88*alpha))
+				} else {
+					p.Text(x+18, by+18, money, 11, white.Alpha(0.82*alpha))
+				}
+			}
+		}
 	})
 }

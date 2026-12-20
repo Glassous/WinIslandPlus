@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"image"
 	"log"
+	"math"
 	"os"
 	"time"
 
@@ -20,16 +21,19 @@ import (
 var icon []byte
 
 const width = 800
-const height = 202
+const height = 234
 
 type app struct {
-	dsh         *harness
-	stopHarness context.CancelFunc
-	dshOpen     bool
-	dshRect     ui.Rect
-	sideRegion  mygo.Rectangle
-	draft       *draft
-	drag        *dragState
+	dsh          *harness
+	stopHarness  context.CancelFunc
+	stopOutside  context.CancelFunc
+	dshOpen      bool
+	dshRect      ui.Rect
+	sideRegion   mygo.Rectangle
+	regionRadius float32
+	sideRadius   float32
+	draft        *draft
+	drag         *dragState
 
 	win, settings             *mygo.Window
 	cfg                       config
@@ -40,13 +44,111 @@ type app struct {
 	lyrics                    lyrics
 	cancel                    context.CancelFunc
 	generation                int
+	lastLookupKey             string
+	lookupRetries             int
+	retryAt                   time.Time
 	message                   string
 	expires                   time.Time
 	expanded, hidden, seeking bool
+	optimisticPlaying         bool
+	optimisticUntil           time.Time
+	prevClick, nextClick      time.Time
+	hoverBtn, pressBtn        int
 	lastAction                time.Time
 	frame                     ui.Rect
 	region                    mygo.Rectangle
 	seekPos                   int64
+}
+
+func needsLyricsLookup(old, cur track) bool {
+	if cur.title == "" {
+		return false
+	}
+	if cur.key() != old.key() {
+		return true
+	}
+	if old.duration <= 0 && cur.duration > 0 {
+		return true
+	}
+	if cur.duration > 0 && old.duration > 0 && math.Abs(float64(cur.duration-old.duration)) > 4000 {
+		return true
+	}
+	return false
+}
+
+func (a *app) isPlaying() bool {
+	if time.Now().Before(a.optimisticUntil) {
+		return a.optimisticPlaying
+	}
+	return a.track.playing
+}
+
+func (a *app) setExpanded(mediaOpen, dshOpen bool) {
+	if mediaOpen && !a.showMedia() {
+		mediaOpen = false
+	}
+	if dshOpen && a.dsh == nil {
+		dshOpen = false
+	}
+	if mediaOpen {
+		dshOpen = false
+	}
+	wasOpen := a.expanded || a.dshOpen
+	nowOpen := mediaOpen || dshOpen
+	a.expanded = mediaOpen
+	a.dshOpen = dshOpen
+	if nowOpen && !wasOpen {
+		a.lastAction = time.Now()
+		a.startOutsideWatch()
+	} else if !nowOpen && wasOpen {
+		a.hoverBtn = 0
+		a.pressBtn = 0
+		a.stopOutsideWatch()
+	} else if nowOpen {
+		a.lastAction = time.Now()
+	}
+	if a.win != nil {
+		a.win.Invalidate()
+	}
+}
+
+func (a *app) startOutsideWatch() {
+	a.stopOutsideWatch()
+	ctx, cancel := context.WithCancel(context.Background())
+	a.stopOutside = cancel
+	go func() {
+		ticker := time.NewTicker(35 * time.Millisecond)
+		defer ticker.Stop()
+		prevDown := mouseButtonsDown()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				down := mouseButtonsDown()
+				edge := down && !prevDown
+				prevDown = down
+				if !edge {
+					continue
+				}
+				a.win.Update(func() {
+					if ctx.Err() != nil || (!a.expanded && !a.dshOpen) || a.seeking || a.drag != nil {
+						return
+					}
+					if cursorOutsideRects(a.win.NativeHandle(), a.region, a.sideRegion) {
+						a.setExpanded(false, false)
+					}
+				})
+			}
+		}
+	}()
+}
+
+func (a *app) stopOutsideWatch() {
+	if a.stopOutside != nil {
+		a.stopOutside()
+		a.stopOutside = nil
+	}
 }
 
 func (a *app) showMedia() bool { return a.track.title != "" || a.cfg.Persistent || a.draft != nil }
@@ -101,6 +203,11 @@ func (a *app) lookup(refresh bool) {
 	a.generation++
 	gen := a.generation
 	t := a.track
+	a.retryAt = time.Time{}
+	if refresh || t.key() != a.lastLookupKey {
+		a.lastLookupKey = t.key()
+		a.lookupRetries = 0
+	}
 	a.lyrics = lyrics{}
 	if t.title == "" {
 		return
@@ -110,8 +217,14 @@ func (a *app) lookup(refresh bool) {
 	a.lyrics.Source = "正在匹配歌词…"
 	go resolve(ctx, t, a.cfg.Online, refresh, func(l lyrics) {
 		a.win.Update(func() {
-			if a.generation == gen {
-				a.lyrics = l
+			if a.generation != gen {
+				return
+			}
+			a.lyrics = l
+			// Retry briefly if an in-island track switch raced with metadata settling.
+			if len(l.Lines) == 0 && l.Source == "暂无匹配歌词" && a.cfg.Online && a.lookupRetries < 2 {
+				a.lookupRetries++
+				a.retryAt = time.Now().Add(1500 * time.Millisecond)
 			}
 		})
 	})
@@ -120,8 +233,11 @@ func (a *app) receive(t track, status string) {
 	a.win.Update(func() {
 		old := a.track
 		changed := t.key() != old.key()
-		if old.playing && !t.playing && a.cfg.PauseCollapse {
-			a.expanded = false
+		if time.Now().Before(a.optimisticUntil) && t.playing == a.optimisticPlaying {
+			a.optimisticUntil = time.Time{}
+		}
+		if old.playing && !t.playing && a.cfg.PauseCollapse && time.Since(a.lastAction) > 2*time.Second {
+			a.setExpanded(false, a.dshOpen)
 		}
 		a.track = t
 		if changed || old.art != t.art {
@@ -131,21 +247,22 @@ func (a *app) receive(t track, status string) {
 			}
 		}
 		a.visibility()
-		if changed || old.duration <= 0 && t.duration > 0 {
+		if needsLyricsLookup(old, t) {
 			a.seeking = false
 			a.message = ""
 			a.lookup(false)
 			if a.settings != nil {
 				a.settings.Invalidate()
 			}
+		} else if !a.retryAt.IsZero() && time.Now().After(a.retryAt) && len(a.lyrics.Lines) == 0 && t.title != "" {
+			a.lookup(false)
 		}
 		if status != "" {
 			a.message = status
 			a.expires = time.Now().Add(2 * time.Second)
 		}
-		if a.cfg.IdleCollapse && time.Since(a.lastAction).Seconds() > a.cfg.IdleSeconds && !a.seeking {
-			a.expanded = false
-			a.dshOpen = false
+		if a.cfg.IdleCollapse && (a.expanded || a.dshOpen) && !a.lastAction.IsZero() && time.Since(a.lastAction).Seconds() > a.cfg.IdleSeconds && !a.seeking {
+			a.setExpanded(false, false)
 		}
 	})
 }

@@ -10,10 +10,11 @@ import (
 )
 
 var (
-	white = ui.Hex("#fafafa")
-	dim   = ui.Hex("#99999f")
-	mint  = ui.Hex("#96efd2")
-	black = ui.Hex("#09090b")
+	white     = ui.Hex("#fafafa")
+	dim       = ui.Hex("#99999f")
+	lyricNext = ui.Hex("#7c7c86")
+	mint      = ui.Hex("#96efd2")
+	black     = ui.Hex("#09090b")
 )
 
 func rect(x, y, w, h float32) ui.Rect { return ui.Rect{X: x, Y: y, W: w, H: h} }
@@ -26,21 +27,57 @@ func (a *app) action(slot int) {
 	default:
 	}
 }
+
+func ctrlCenter(baseX float32, idx int) float32 {
+	switch idx {
+	case 1:
+		return baseX + 100
+	case 2:
+		return baseX + 168
+	default:
+		return baseX + 236
+	}
+}
+
+func hitCtrl(x, y float32) int {
+	if y < 115 || y >= 161 {
+		return 0
+	}
+	for i := 1; i <= 3; i++ {
+		cx := ctrlCenter(0, i)
+		if x >= cx-34 && x <= cx+34 {
+			return i
+		}
+	}
+	return 0
+}
+
 func (a *app) input(box ui.Element) {
-	x, y, over := box.PointerPosition()
-	inside := over && a.frame.Contains(x, y)
-	onDsh := over && a.dsh != nil && a.dshRect.Contains(x, y)
-	x -= a.frame.X
-	y -= a.frame.Y
+	px, py, over := box.PointerPosition()
+	inside := over && a.frame.W > 0 && a.frame.Contains(px, py)
+	onDsh := over && a.dsh != nil && a.dshRect.W > 0 && a.dshRect.Contains(px, py)
+	x := px - a.frame.X
+	y := py - a.frame.Y
 	pressed, clicked, right := box.Pressed(), box.Clicked(), box.RightClicked()
 	if inside || onDsh {
 		a.lastAction = time.Now()
 	}
+	if a.expanded && inside {
+		a.hoverBtn = hitCtrl(x, y)
+		if pressed {
+			a.pressBtn = a.hoverBtn
+		} else {
+			a.pressBtn = 0
+		}
+	} else {
+		a.hoverBtn = 0
+		a.pressBtn = 0
+	}
+	// Block right-click inside either island; never open settings on right-click.
 	if right && (inside || onDsh) {
-		a.win.Update(a.openSettings)
 		return
 	}
-	if a.seeking || pressed && inside && a.expanded && y >= 86 && y < 117 && a.track.duration > 0 {
+	if a.seeking || pressed && inside && a.expanded && y >= 86 && y < 115 && a.track.duration > 0 {
 		a.seekPos = int64(max(0, min(1, (x-54)/228)) * float32(a.track.duration))
 		if a.seeking && !pressed {
 			a.action(seek)
@@ -52,44 +89,61 @@ func (a *app) input(box ui.Element) {
 		return
 	}
 	if clicked && onDsh {
-		a.dshOpen = !a.dshOpen
-		a.expanded = false
+		a.setExpanded(false, !a.dshOpen)
 		return
 	}
 	if !inside || !clicked {
 		return
 	}
-	if a.expanded && y >= 117 && y < 165 && x > 79 && x < 257 {
-		switch {
-		case x < 138:
+	// Swallow clicks in the seekbar band so near-misses don't collapse the island.
+	if a.expanded && y >= 86 && y < 115 {
+		return
+	}
+	// Swallow clicks in the control band and dispatch hit button.
+	if a.expanded && y >= 115 && y < 165 {
+		switch hitCtrl(x, y) {
+		case 1:
+			a.prevClick = time.Now()
 			a.action(previous)
-		case x > 198:
-			a.action(next)
-		default:
+		case 2:
+			a.optimisticPlaying = !a.isPlaying()
+			a.optimisticUntil = time.Now().Add(1200 * time.Millisecond)
 			a.action(toggle)
+		case 3:
+			a.nextClick = time.Now()
+			a.action(next)
 		}
 		return
 	}
-	a.dshOpen = false
-	a.expanded = !a.expanded
+	a.setExpanded(!a.expanded, false)
 }
+
 func (a *app) island(c *ui.Context) {
 	c.Root().Background(ui.Transparent)
 	box := ui.Box(c).Fill()
 	a.input(box)
-	var target float32
-	if a.expanded {
-		target = 1
-	}
-	progress := box.Animate("expand", target, 240*time.Millisecond)
+	cfg := a.layout()
 	t := a.track
+	playing := a.isPlaying()
+
+	// Prompt idle auto-collapse even when paused or when no media events arrive.
+	if a.cfg.IdleCollapse && (a.expanded || a.dshOpen) && !a.lastAction.IsZero() && !a.seeking && a.drag == nil {
+		if time.Since(a.lastAction).Seconds() > a.cfg.IdleSeconds {
+			a.setExpanded(false, false)
+		} else {
+			c.After(150 * time.Millisecond)
+		}
+	}
+
 	pos := t.position(time.Now())
 	if a.seeking {
 		pos = a.seekPos
 	}
-	cfg := a.layout()
-	if t.playing && (a.expanded || cfg.Style == styles[0]) {
+	if playing && (a.expanded || cfg.Style == styles[0]) {
 		c.After(time.Second / 24)
+	}
+	if time.Since(a.prevClick) < 260*time.Millisecond || time.Since(a.nextClick) < 260*time.Millisecond {
+		c.After(time.Second / 60)
 	}
 	clock := pos + int64(a.cfg.playerOffset(t)+a.cfg.songOffset(t))
 	v, end := a.lyrics.current(clock)
@@ -103,50 +157,110 @@ func (a *app) island(c *ui.Context) {
 	base := float32(cfg.PillWidth)
 	size := 14 * base / 68
 	textWidth, _ := c.MeasureText(8192, ui.Span{Text: label, Size: size})
-	pill := base
+	lyricPillW := base
 	if cfg.Style == styles[0] {
-		pill = max(pill, min(438, textWidth+base/2+20))
+		lyricPillW = max(base, min(438, textWidth+base/2+20))
 	}
-	w := box.Animate("width", pill, 200*time.Millisecond)
-	w += (336 - w) * progress
-	h := base/2 + (170-base/2)*progress
-	a.layoutFrames(cfg, w, h)
-	frame := a.frame
-	x, y := frame.X, frame.Y
+
+	tgt := a.computeTargets(cfg, base, lyricPillW, a.expanded, a.dshOpen)
+	const morphDur = 260 * time.Millisecond
+
+	mx := box.Animate("mx", tgt.media.X, morphDur)
+	my := box.Animate("my", tgt.media.Y, morphDur)
+	mw := box.Animate("mw", tgt.media.W, morphDur)
+	mh := box.Animate("mh", tgt.media.H, morphDur)
+	mr := box.Animate("mr", tgt.mediaRad, morphDur)
+	mm := box.Animate("mm", tgt.mediaMorph, morphDur)
+
+	dx := box.Animate("dx", tgt.dsh.X, morphDur)
+	dy := box.Animate("dy", tgt.dsh.Y, morphDur)
+	dw := box.Animate("dw", tgt.dsh.W, morphDur)
+	dh := box.Animate("dh", tgt.dsh.H, morphDur)
+	dr := box.Animate("dr", tgt.dshRad, morphDur)
+	dm := box.Animate("dm", tgt.dshMorph, morphDur)
+
+	var playTarget float32
+	if playing {
+		playTarget = 1
+	}
+	playAnim := box.Animate("playState", playTarget, 240*time.Millisecond)
+
+	var btnHover [3]float32
+	var btnScale [3]float32
+	for i := 0; i < 3; i++ {
+		var ht float32
+		if a.hoverBtn == i+1 {
+			ht = 1
+		}
+		st := float32(1)
+		if a.pressBtn == i+1 {
+			st = 0.90
+		} else if a.hoverBtn == i+1 {
+			st = 1.06
+		}
+		btnHover[i] = box.Animate(fmt.Sprintf("bh%d", i), ht, 120*time.Millisecond)
+		btnScale[i] = box.Animate(fmt.Sprintf("bs%d", i), st, 130*time.Millisecond)
+	}
+
+	mediaRect := rect(mx, my, mw, mh)
+	dshRect := rect(dx, dy, dw, dh)
+	a.applyShape(mediaRect, dshRect, mr, dr)
+
 	box.Draw(func(p *ui.Painter, _ ui.Rect) {
-		a.drawHarness(p)
-		if frame.W <= 0 {
+		a.drawHarness(p, dshRect, dr, dm)
+		if mediaRect.W <= 1 || mediaRect.H <= 1 {
 			return
 		}
-		if t.playing && !a.expanded && cfg.Style == styles[1] {
+		if playing && !a.expanded && cfg.Style == styles[1] && mediaRect.W > base*0.7 {
 			p.AnimationFrameRate(24)
 		}
-		radius := base/4 + (28-base/4)*progress
-		p.Fill(frame, black, radius)
-		p.Clip(frame, radius, func() {
-			side := base/2 - 10 + (73-base/2)*progress
-			r := rect(x+6+12*progress, y+5+12*progress, side, side)
-			p.Clip(r, 6+5*progress, func() { p.Image(a.cover, r, ui.Cover) })
-			if progress < 0.70 {
+		rad := min(mediaRect.H/2, mr)
+		p.Fill(mediaRect, black, rad)
+		p.Clip(mediaRect, rad, func() {
+			x, y, w := mediaRect.X, mediaRect.Y, mediaRect.W
+			pillH := base / 2
+			circleLike := w < pillH+12 && mm < 0.25
+			side := pillH - 10 + (73-pillH)*mm
+			cx := x + 6 + 12*mm
+			if circleLike {
+				cx = x + (w-side)/2
+			}
+			cy := y + 5 + 12*mm
+			if circleLike {
+				cy = y + (mediaRect.H-side)/2
+			}
+			r := rect(cx, cy, side, side)
+			if !(circleLike && t.art == nil) {
+				p.Clip(r, 6+5*mm, func() { p.Image(a.cover, r, ui.Cover) })
+			} else {
+				bars(p, x+w/2-9, y+mediaRect.H/2, playing)
+			}
+			// Pill layer
+			if mm < 0.65 && !circleLike && w > pillH+14 {
 				switch cfg.Style {
 				case styles[1]:
-					bars(p, x+w-29, y+base/4, t.playing)
+					bars(p, x+w-29, y+mediaRect.H/2, playing)
 				case styles[2]:
-					ring(p, x+w-18, y+base/4, pos, t.duration)
+					ring(p, x+w-18, y+mediaRect.H/2, pos, t.duration)
 				default:
-					line(p, rect(x+base/2+5, y+base/4-size*.7, w-base/2-15, size*1.6), size, label, v, clock, end, a.cfg.Highlight)
+					line(p, rect(x+pillH+5, y+mediaRect.H/2-size*.7, w-pillH-15, size*1.6), size, label, v, clock, end, a.cfg.Highlight, 1)
 				}
-				return
 			}
-			a.card(p, x, y, pos, v, clock, end)
+			// Expanded card layer
+			if mm > 0.35 {
+				cardAlpha := max(0, min(1, (mm-0.35)/0.45))
+				a.card(p, x, y, pos, v, clock, end, cardAlpha, playing, playAnim, btnHover, btnScale)
+			}
 		})
 	})
 }
+
 func measure(p *ui.Painter, s string, size float32) float32 {
 	w, _ := p.MeasureText(8192, ui.Span{Text: s, Size: size})
 	return w
 }
-func line(p *ui.Painter, r ui.Rect, size float32, s string, v verse, clock, end int64, words bool) {
+
+func line(p *ui.Painter, r ui.Rect, size float32, s string, v verse, clock, end int64, words bool, alpha float32) {
 	total := measure(p, s, size)
 	fill := total
 	if v.Text != "" {
@@ -170,12 +284,13 @@ func line(p *ui.Painter, r ui.Rect, size float32, s string, v verse, clock, end 
 		start -= min(total-r.W, max(0, fill-r.W*.62))
 	}
 	p.Clip(r, 0, func() {
-		p.Text(start, r.Y, s, size, dim)
+		p.Text(start, r.Y, s, size, dim.Alpha(alpha))
 		if fill > 0 {
-			p.Clip(rect(start, r.Y, fill+0.3, r.H), 0, func() { p.Text(start, r.Y, s, size, white) })
+			p.Clip(rect(start, r.Y, fill+0.3, r.H), 0, func() { p.Text(start, r.Y, s, size, white.Alpha(alpha)) })
 		}
 	})
 }
+
 func bars(p *ui.Painter, x, y float32, playing bool) {
 	now := float64(time.Now().UnixMilli()) / 1000
 	for i := 0; i < 4; i++ {
@@ -186,6 +301,7 @@ func bars(p *ui.Painter, x, y float32, playing bool) {
 		p.Fill(rect(x+5*float32(i), y-h/2, 3, h), mint, 1.5)
 	}
 }
+
 func ring(p *ui.Painter, x, y float32, pos, duration int64) {
 	p.Stroke(rect(x-8, y-8, 16, 16), dim, 8, 2)
 	for i := 0; i < 60 && duration > 0 && int64(i)*duration < pos*60; i++ {
@@ -193,61 +309,118 @@ func ring(p *ui.Painter, x, y float32, pos, duration int64) {
 		p.Fill(rect(x-1+float32(7*math.Sin(angle)), y-1-float32(7*math.Cos(angle)), 2, 2), mint, 1)
 	}
 }
+
 func stamp(ms int64) string { return fmt.Sprintf("%d:%02d", ms/60000, ms/1000%60) }
-func triangle(p *ui.Painter, x, y, dir, size float32) {
-	for i := float32(0); i < size; i++ {
-		h := (size - i) * .68
-		p.Fill(rect(x+dir*(i-size/2), y-h, 1.2, h*2), white, 0.5)
-	}
+
+func vectorTriangle(p *ui.Painter, cx, cy, dir, halfW, halfH float32, c ui.Color) {
+	var path ui.Path
+	path.MoveTo(cx-dir*halfW, cy-halfH).
+		LineTo(cx+dir*halfW, cy).
+		LineTo(cx-dir*halfW, cy+halfH).
+		Close()
+	p.FillPath(&path, c)
 }
-func (a *app) card(p *ui.Painter, x, y float32, pos int64, v verse, clock, end int64) {
+
+func nudgeOffset(at time.Time, dir float32) float32 {
+	if at.IsZero() {
+		return 0
+	}
+	d := time.Since(at).Seconds()
+	if d < 0 || d > 0.24 {
+		return 0
+	}
+	return dir * float32(math.Sin(d/0.24*math.Pi)) * 3.5
+}
+
+func (a *app) card(p *ui.Painter, x, y float32, pos int64, v verse, clock, end int64, alpha float32, playing bool, playAnim float32, btnHover, btnScale [3]float32) {
 	t := a.track
 	title, artist := t.title, t.artist
 	if title == "" {
 		title = "WinIslandPlus"
-		artist = "右键打开 MyGo 设置"
+		artist = "点击托盘图标打开设置"
 	}
 	p.Clip(rect(x+94, y+12, 196, 43), 0, func() {
-		p.Text(x+94, y+13, title, 16, white)
-		p.Text(x+94, y+35, artist, 12, dim)
+		p.Text(x+94, y+13, title, 16, white.Alpha(alpha))
+		p.Text(x+94, y+35, artist, 12, dim.Alpha(alpha))
 	})
-	bars(p, x+298, y+29, t.playing)
+	bars(p, x+298, y+29, playing)
+	hasMsg := time.Now().Before(a.expires)
 	lyric := v.Text
 	if lyric == "" {
 		lyric = a.lyrics.Source
 	}
-	if time.Now().Before(a.expires) {
+	if hasMsg {
 		lyric = a.message
 		v = verse{}
 	}
-	line(p, rect(x+94, y+53, 224, 20), 13, lyric, v, clock, end, a.cfg.Highlight)
-	if v.Text != "" {
+	// Two-line lyrics: current line full + next line partial peek + bottom feathering.
+	if !hasMsg && v.Text != "" {
 		n, _ := a.lyrics.current(end)
 		if n.At > v.At {
-			p.Clip(rect(x+94, y+71, 224, 17), 0, func() { p.Text(x+94, y+71, n.Text, 11, dim) })
-		}
-	}
-	p.Text(x+17, y+93, stamp(pos), 11, dim)
-	p.Text(x+288, y+93, "−"+stamp(max(0, t.duration-pos)), 11, dim)
-	p.Fill(rect(x+54, y+99, 228, 4), ui.Hex("#414146"), 2)
-	if t.duration > 0 {
-		w := 228 * float32(pos) / float32(t.duration)
-		p.Fill(rect(x+54, y+99, w, 4), white, 2)
-		if a.seeking {
-			p.Fill(rect(x+49+w, y+96, 10, 10), white, 5)
-		}
-	}
-	cy := y + 136
-	for _, dir := range []float32{-1, 1} {
-		center := x + 168 + dir*58
-		triangle(p, center-4, cy, dir, 10)
-		triangle(p, center+5, cy, dir, 10)
-	}
-	if t.playing {
-		for _, i := range []float32{160, 170} {
-			p.Fill(rect(x+i, cy-10, 6, 20), white, 2)
+			p.Clip(rect(x+94, y+53, 224, 24), 0, func() {
+				line(p, rect(x+94, y+53, 224, 17), 12.5, lyric, v, clock, end, a.cfg.Highlight, alpha)
+				p.Text(x+94, y+69, n.Text, 12.5, lyricNext.Alpha(alpha))
+				p.FillGradient(rect(x+94, y+64, 224, 13), ui.LinearGradient{
+					From:  black.Alpha(0),
+					To:    black.Alpha(alpha),
+					Angle: 180,
+				}, 0)
+			})
+		} else {
+			line(p, rect(x+94, y+53, 224, 18), 12.5, lyric, v, clock, end, a.cfg.Highlight, alpha)
 		}
 	} else {
-		triangle(p, x+169, cy, 1, 17)
+		line(p, rect(x+94, y+53, 224, 18), 12.5, lyric, v, clock, end, a.cfg.Highlight, alpha)
+	}
+
+	p.Text(x+17, y+93, stamp(pos), 11, dim.Alpha(alpha))
+	p.Text(x+288, y+93, "−"+stamp(max(0, t.duration-pos)), 11, dim.Alpha(alpha))
+	p.Fill(rect(x+54, y+99, 228, 4), ui.Hex("#414146").Alpha(alpha), 2)
+	if t.duration > 0 {
+		w := 228 * float32(pos) / float32(t.duration)
+		p.Fill(rect(x+54, y+99, w, 4), white.Alpha(alpha), 2)
+		if a.seeking {
+			p.Fill(rect(x+49+w, y+96, 10, 10), white.Alpha(alpha), 5)
+		}
+	}
+
+	cy := y + 138
+	for i := 0; i < 3; i++ {
+		cx := ctrlCenter(x, i+1)
+		sc := btnScale[i]
+		bgAlpha := btnHover[i] * 0.11 * alpha
+		p.Transform(ui.Scaling(sc, sc), cx, cy, func() {
+			if bgAlpha > 0.004 {
+				p.Fill(rect(cx-34, cy-21, 68, 42), white.Alpha(bgAlpha), 13)
+			}
+			switch i {
+			case 0: // Previous
+				nx := cx + nudgeOffset(a.prevClick, -1)
+				vectorTriangle(p, nx-4.5, cy, -1, 4.5, 6.5, white.Alpha(alpha))
+				vectorTriangle(p, nx+4.5, cy, -1, 4.5, 6.5, white.Alpha(alpha))
+			case 1: // Play / Pause smooth crossfade + rotate + scale
+				playO := max(0, min(1, 1-playAnim)) * alpha
+				if playO > 0.01 {
+					ps := 0.5 + 0.5*(1-playAnim)
+					pr := 60 * playAnim
+					p.Transform(ui.Scaling(ps, ps).Then(ui.Rotation(pr)), cx, cy, func() {
+						vectorTriangle(p, cx+1.5, cy, 1, 8, 9.5, white.Alpha(playO))
+					})
+				}
+				pauseO := max(0, min(1, playAnim)) * alpha
+				if pauseO > 0.01 {
+					ps := 0.5 + 0.5*playAnim
+					pr := -60 * (1 - playAnim)
+					p.Transform(ui.Scaling(ps, ps).Then(ui.Rotation(pr)), cx, cy, func() {
+						p.Fill(rect(cx-8, cy-9.5, 5.5, 19), white.Alpha(pauseO), 2)
+						p.Fill(rect(cx+2.5, cy-9.5, 5.5, 19), white.Alpha(pauseO), 2)
+					})
+				}
+			case 2: // Next
+				nx := cx + nudgeOffset(a.nextClick, 1)
+				vectorTriangle(p, nx-4.5, cy, 1, 4.5, 6.5, white.Alpha(alpha))
+				vectorTriangle(p, nx+4.5, cy, 1, 4.5, 6.5, white.Alpha(alpha))
+			}
+		})
 	}
 }

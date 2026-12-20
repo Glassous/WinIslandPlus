@@ -423,6 +423,12 @@ func mediaLoop(actions <-chan command, send func(track, string)) {
 				send(t, "播放器不支持此操作")
 			} else if a.slot == seek {
 				last = track{}
+			} else if a.slot == next || a.slot == previous {
+				// Clear stale metadata/duration carried over from the previous track
+				// and give the player a brief moment to commit the new SMTC state.
+				last = track{player: t.player}
+				seen = time.Time{}
+				time.Sleep(150 * time.Millisecond)
 			}
 		case <-time.After(interval):
 		}
