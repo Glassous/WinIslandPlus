@@ -31,11 +31,11 @@ func (a *app) action(slot int) {
 func ctrlCenter(baseX float32, idx int) float32 {
 	switch idx {
 	case 1:
-		return baseX + 100
+		return baseX + 106
 	case 2:
-		return baseX + 168
+		return baseX + 174
 	default:
-		return baseX + 236
+		return baseX + 242
 	}
 }
 
@@ -73,6 +73,7 @@ func (a *app) input(box ui.Element) {
 	}
 	if a.expanded && inside {
 		a.hoverBtn = hitCtrl(x, y)
+		a.hoverSeek = y >= 86 && y < 115 && a.track.duration > 0
 		if pressed {
 			a.pressBtn = a.hoverBtn
 		} else {
@@ -80,6 +81,7 @@ func (a *app) input(box ui.Element) {
 		}
 	} else {
 		a.hoverBtn = 0
+		a.hoverSeek = false
 		a.pressBtn = 0
 	}
 	// Block right-click inside any island; never open settings on right-click.
@@ -87,7 +89,7 @@ func (a *app) input(box ui.Element) {
 		return
 	}
 	if a.seeking || pressed && inside && a.expanded && y >= 86 && y < 115 && a.track.duration > 0 {
-		a.seekPos = int64(max(0, min(1, (x-54)/228)) * float32(a.track.duration))
+		a.seekPos = int64(max(0, min(1, (x-55)/232)) * float32(a.track.duration))
 		if a.seeking && !pressed {
 			a.action(seek)
 		}
@@ -138,6 +140,8 @@ func (a *app) island(c *ui.Context) {
 	cfg := a.layout()
 	t := a.track
 	playing := a.isPlaying()
+	now := time.Now()
+	pal, fadeT, fading := a.samplePalette(now)
 
 	// Prompt idle auto-collapse even when paused or when no media events arrive.
 	if a.cfg.IdleCollapse && (a.expanded || a.openSource != "") && !a.lastAction.IsZero() && !a.seeking && a.drag == nil {
@@ -148,15 +152,9 @@ func (a *app) island(c *ui.Context) {
 		}
 	}
 
-	pos := t.position(time.Now())
+	pos := t.position(now)
 	if a.seeking {
 		pos = a.seekPos
-	}
-	if playing && (a.expanded || cfg.Style == styles[0]) {
-		c.After(time.Second / 24)
-	}
-	if time.Since(a.prevClick) < 260*time.Millisecond || time.Since(a.nextClick) < 260*time.Millisecond {
-		c.After(time.Second / 60)
 	}
 	clock := pos + int64(a.cfg.playerOffset(t)+a.cfg.songOffset(t))
 	v, end := a.lyrics.current(clock)
@@ -215,7 +213,15 @@ func (a *app) island(c *ui.Context) {
 	if playing {
 		playTarget = 1
 	}
-	playAnim := box.Animate("playState", playTarget, 240*time.Millisecond)
+	playAnim := box.Animate("playState", playTarget, 300*time.Millisecond)
+
+	var seekTarget float32
+	if a.seeking {
+		seekTarget = 1
+	} else if a.hoverSeek {
+		seekTarget = 0.62
+	}
+	seekAnim := box.Animate("seekThumb", seekTarget, 140*time.Millisecond)
 
 	var btnHover [3]float32
 	var btnScale [3]float32
@@ -234,8 +240,40 @@ func (a *app) island(c *ui.Context) {
 		btnScale[i] = box.Animate(fmt.Sprintf("bs%d", i), st, 130*time.Millisecond)
 	}
 
+	glowActive := pal.hasMedia && pal.artMix > 0.005
+	a.advanceGlow(now, playing, a.expanded, glowActive)
+
+	animGlow := a.expanded && glowActive && (playing || (playAnim > 0.01 && playAnim < 0.99))
+	if (playing && (a.expanded || cfg.Style == styles[0])) || fading || animGlow ||
+		time.Since(a.prevClick) < 260*time.Millisecond || time.Since(a.nextClick) < 260*time.Millisecond {
+		c.After(time.Second / 60)
+	}
+
 	mediaRect := rect(mx, my, mw, mh)
+	rad := min(mediaRect.H/2, mr)
 	a.applyShapes(mediaRect, mr, agentRects, agentRads)
+
+	hasMsg := now.Before(a.expires)
+	lyric := v.Text
+	lyricVerse := v
+	if lyric == "" {
+		lyric = a.lyrics.Source
+	}
+	if hasMsg {
+		lyric = a.message
+		lyricVerse = verse{}
+	}
+	var nextVerse verse
+	if !hasMsg && v.Text != "" {
+		n, _ := a.lyrics.current(end)
+		if n.At > v.At {
+			nextVerse = n
+		}
+	}
+	cardAlpha := max(0, min(1, (mm-0.35)/0.45))
+	hasTwoLine := mm > 0.35 && nextVerse.At > lyricVerse.At && lyricVerse.Text != "" && !hasMsg
+	eff := pal.artMix * clamp32((mm-0.04)/0.60, 0, 1)
+	energy := clamp32(playAnim, 0, 1)
 
 	box.Draw(func(p *ui.Painter, _ ui.Rect) {
 		for i, s := range sources {
@@ -244,48 +282,203 @@ func (a *app) island(c *ui.Context) {
 		if mediaRect.W <= 1 || mediaRect.H <= 1 {
 			return
 		}
-		if playing && !a.expanded && cfg.Style == styles[1] && mediaRect.W > base*0.7 {
-			p.AnimationFrameRate(24)
+		if ((playing || playAnim > 0.01) && (a.expanded || cfg.Style == styles[1] || t.art == nil)) || fading || animGlow {
+			p.AnimationFrameRate(60)
 		}
-		rad := min(mediaRect.H/2, mr)
-		p.Fill(mediaRect, black, rad)
+		baseMix := max(pal.artMix*0.45, eff*0.92)
+		p.Fill(mediaRect, black.MixOklab(pal.cardBase, baseMix), rad)
 		p.Clip(mediaRect, rad, func() {
+			if eff > 0.005 {
+				a.drawAmbientLight(p, mediaRect, pal, eff, energy, fadeT, fading)
+			}
 			x, y, w := mediaRect.X, mediaRect.Y, mediaRect.W
 			pillH := base / 2
 			circleLike := w < pillH+12 && mm < 0.25
-			side := pillH - 10 + (73-pillH)*mm
-			cx := x + 6 + 12*mm
+			const collapsedPad float32 = 14
+			side := (pillH - collapsedPad) + (63-(pillH-collapsedPad))*mm
+			cx := x + collapsedPad/2 + (18-collapsedPad/2)*mm
 			if circleLike {
 				cx = x + (w-side)/2
 			}
-			cy := y + 5 + 12*mm
+			cy := y + collapsedPad/2 + (17-collapsedPad/2)*mm
 			if circleLike {
 				cy = y + (mediaRect.H-side)/2
 			}
 			r := rect(cx, cy, side, side)
+			covRad := 5 + 6*mm
 			if !(circleLike && t.art == nil) {
-				p.Clip(r, 6+5*mm, func() { p.Image(a.cover, r, ui.Cover) })
+				if mm > 0.08 && pal.hasMedia {
+					p.Shadow(r, covRad, 0, 5, 11, 0, ui.RGBA(0, 0, 0, 0.48*mm))
+					if eff > 0.01 {
+						p.Shadow(r, covRad, 0, 3, 15, 0, pal.glowA.Alpha((0.36+0.18*energy)*eff))
+					}
+				}
+				p.Clip(r, covRad, func() { p.Image(a.cover, r, ui.Cover) })
+				if mm > 0.10 {
+					p.Stroke(r, white.Alpha(0.16*mm), covRad, 1)
+				}
 			} else {
-				bars(p, x+w/2-9, y+mediaRect.H/2, playing)
+				bars(p, x+w/2-9.5, y+mediaRect.H/2, playAnim, pal, 1)
 			}
 			// Pill layer
 			if mm < 0.65 && !circleLike && w > pillH+14 {
 				switch cfg.Style {
 				case styles[1]:
-					bars(p, x+w-29, y+mediaRect.H/2, playing)
+					bars(p, x+w-30, y+mediaRect.H/2, playAnim, pal, 1)
 				case styles[2]:
-					ring(p, x+w-18, y+mediaRect.H/2, pos, t.duration)
+					ring(p, x+w-18, y+mediaRect.H/2, pos, t.duration, pal)
 				default:
-					line(p, rect(x+pillH+5, y+mediaRect.H/2-size*.7, w-pillH-15, size*1.6), size, label, v, clock, end, a.cfg.Highlight, 1)
+					line(p, rect(x+pillH+5, y+mediaRect.H/2-size*.7, w-pillH-15, size*1.6), size, label, v, clock, end, a.cfg.Highlight, pal, 1)
 				}
 			}
 			// Expanded card layer
 			if mm > 0.35 {
-				cardAlpha := max(0, min(1, (mm-0.35)/0.45))
-				a.card(p, x, y, pos, v, clock, end, cardAlpha, playing, playAnim, btnHover, btnScale)
+				a.card(p, x, y, pos, lyric, lyricVerse, clock, end, cardAlpha, playAnim, seekAnim, pal, btnHover, btnScale, hasTwoLine)
 			}
 		})
+		if eff <= 0.005 {
+			if pal.hasArt && pal.artMix > 0.01 && mm <= 0.35 {
+				p.Stroke(mediaRect, pal.rimLight.Alpha(0.16*pal.artMix), rad, 1)
+			} else if mm > 0.35 {
+				p.Stroke(mediaRect, white.Alpha(0.08*cardAlpha), rad, 1)
+			}
+		}
 	})
+
+	if mediaRect.W > 1 && mediaRect.H > 1 && (eff > 0.005 || hasTwoLine) {
+		box.Children(func() {
+			// Pixel-perfect squircle conic rim light + soft inner edge glow when expanded with album art.
+			if eff > 0.005 {
+				rimAlpha := (0.36 + 0.28*energy) * eff
+				angle := float32(math.Mod(a.glowPhase*26, 360))
+				ui.Box(c).Absolute().Left(mediaRect.X).Top(mediaRect.Y).Size(mediaRect.W, mediaRect.H).Radius(rad).
+					InsetShadow(0, 1, 20, -4, pal.glowA.Alpha((0.18+0.14*energy)*eff)).
+					Border(1.25, ui.Color{}).
+					BorderConicGradient(ui.ConicGradient{
+						Angle: angle,
+						Oklab: true,
+						Stops: []ui.GradientStop{
+							{Color: pal.rimLight.Alpha(0.74 * rimAlpha), At: 0.0},
+							{Color: pal.accent.Alpha(0.48 * rimAlpha), At: 0.14},
+							{Color: pal.glowB.Alpha(0.14 * rimAlpha), At: 0.33},
+							{Color: pal.accent2.Alpha(0.56 * rimAlpha), At: 0.50},
+							{Color: pal.glowA.Alpha(0.14 * rimAlpha), At: 0.68},
+							{Color: pal.glowC.Alpha(0.32 * rimAlpha), At: 0.85},
+							{Color: pal.rimLight.Alpha(0.74 * rimAlpha), At: 1.0},
+						},
+					}).PassThrough()
+			}
+			// True alpha-masked two-line lyric peek so the next line fades cleanly into the ambient lighting.
+			if hasTwoLine {
+				ui.Box(c).Absolute().Left(mediaRect.X).Top(mediaRect.Y).Size(mediaRect.W, mediaRect.H).Radius(rad).Clip().PassThrough().Children(func() {
+					ui.Box(c).Absolute().Left(94).Top(52).Size(234, 32).
+						MaskLinearGradient(ui.LinearGradient{
+							Angle: 180,
+							Stops: []ui.GradientStop{
+								{Color: black, At: 0.0},
+								{Color: black, At: 0.66},
+								{Color: ui.Transparent, At: 1.0},
+							},
+						}).PassThrough().Draw(func(p *ui.Painter, lr ui.Rect) {
+						line(p, rect(lr.X, lr.Y+1, lr.W, 17), 12.5, lyric, lyricVerse, clock, end, a.cfg.Highlight, pal, cardAlpha)
+						p.Text(lr.X, lr.Y+18, nextVerse.Text, 12.5, pal.lyricNext.Alpha(cardAlpha*0.92))
+					})
+				})
+			}
+		})
+	}
+}
+
+func (a *app) drawAmbientLight(p *ui.Painter, r ui.Rect, pal songPalette, eff, energy, fadeT float32, fading bool) {
+	phase := a.glowPhase
+	// Layer 1: heavily blurred album artwork texture with slow breathing drift while playing.
+	ambAlpha := (0.24 + 0.15*energy) * eff
+	zoom := float32(1.24 + 0.04*math.Sin(phase*0.41))
+	panX := float32(math.Sin(phase*0.29)) * 18
+	panY := float32(math.Cos(phase*0.23)) * 11
+	aw := r.W * zoom
+	ah := aw
+	dst := rect(r.X+(r.W-aw)/2+panX, r.Y+(r.H-ah)/2+panY, aw, ah)
+	if fading && a.ambientPrev != nil && a.ambient != nil {
+		p.ImageRegion(a.ambientPrev, ui.Rect{}, dst, ui.ImageOptions{Tint: white.Alpha(ambAlpha * (1 - fadeT))})
+		p.ImageRegion(a.ambient, ui.Rect{}, dst, ui.ImageOptions{Tint: white.Alpha(ambAlpha * fadeT)})
+	} else if a.ambient != nil {
+		p.ImageRegion(a.ambient, ui.Rect{}, dst, ui.ImageOptions{Tint: white.Alpha(ambAlpha)})
+	} else if fading && a.ambientPrev != nil {
+		p.ImageRegion(a.ambientPrev, ui.Rect{}, dst, ui.ImageOptions{Tint: white.Alpha(ambAlpha * (1 - fadeT))})
+	}
+
+	// Layer 2: multi-tone Oklab radial light orbs (static when paused, orbiting when playing).
+	orbStops := func(c ui.Color, peak float32) []ui.GradientStop {
+		return []ui.GradientStop{
+			{Color: c.Alpha(peak), At: 0.0},
+			{Color: c.Alpha(peak * 0.56), At: 0.36},
+			{Color: c.Alpha(peak * 0.18), At: 0.68},
+			{Color: ui.Transparent, At: 1.0},
+		}
+	}
+	// Key light anchoring behind the album artwork.
+	p.FillRadialGradient(r, ui.RadialGradient{
+		Center: ui.Point{
+			X: 0.20 + 0.07*float32(math.Sin(phase*0.47)),
+			Y: 0.34 + 0.09*float32(math.Cos(phase*0.39)),
+		},
+		Radius: 215 + 18*float32(math.Sin(phase*0.83)),
+		Oklab:  true,
+		Stops:  orbStops(pal.glowA, (0.34+0.18*energy)*eff),
+	}, 0)
+	// Counter-light illuminating the lyrics and waveform side.
+	p.FillRadialGradient(r, ui.RadialGradient{
+		Center: ui.Point{
+			X: 0.80 + 0.09*float32(math.Cos(phase*0.41+1.4)),
+			Y: 0.60 + 0.14*float32(math.Sin(phase*0.34+0.8)),
+		},
+		Radius: 230 + 22*float32(math.Cos(phase*0.71)),
+		Oklab:  true,
+		Stops:  orbStops(pal.glowB, (0.25+0.15*energy)*eff),
+	}, 0)
+	// Tertiary harmonic aura weaving beneath the progress bar and transport controls.
+	p.FillRadialGradient(r, ui.RadialGradient{
+		Center: ui.Point{
+			X: 0.50 + 0.19*float32(math.Sin(phase*0.31+2.5)),
+			Y: 0.88 + 0.08*float32(math.Cos(phase*0.53)),
+		},
+		Radius: 165 + 16*float32(math.Sin(phase*1.12)),
+		Oklab:  true,
+		Stops:  orbStops(pal.glowC, (0.14+0.13*energy)*eff),
+	}, 0)
+
+	// Layer 3: contrast-protecting vertical depth scrim so text stays sharp on bright covers.
+	p.FillGradient(r, ui.LinearGradient{
+		Angle: 180,
+		Oklab: true,
+		Stops: []ui.GradientStop{
+			{Color: pal.cardBase.Alpha(0.14 * eff), At: 0.0},
+			{Color: pal.cardBase.Alpha(0.28 * eff), At: 0.50},
+			{Color: pal.cardBase.Alpha(0.48 * eff), At: 1.0},
+		},
+	}, 0)
+
+	// Layer 4: subtle glass specular top edge and slow diagonal caustic sheen.
+	sweep := float32(0.5 + 0.32*math.Sin(phase*0.48))
+	sheenA := (0.045 + 0.045*energy) * eff
+	p.FillGradient(r, ui.LinearGradient{
+		Angle: 118,
+		Oklab: true,
+		Stops: []ui.GradientStop{
+			{Color: ui.Transparent, At: max(0, sweep-0.28)},
+			{Color: pal.rimLight.Alpha(sheenA), At: sweep},
+			{Color: ui.Transparent, At: min(1, sweep+0.28)},
+		},
+	}, 0)
+	p.FillGradient(r, ui.LinearGradient{
+		Angle: 180,
+		Stops: []ui.GradientStop{
+			{Color: white.Alpha((0.08 + 0.04*energy) * eff), At: 0.0},
+			{Color: pal.accent.Alpha(0.03 * eff), At: 0.18},
+			{Color: ui.Transparent, At: 0.44},
+		},
+	}, 0)
 }
 
 func measure(p *ui.Painter, s string, size float32) float32 {
@@ -293,7 +486,7 @@ func measure(p *ui.Painter, s string, size float32) float32 {
 	return w
 }
 
-func line(p *ui.Painter, r ui.Rect, size float32, s string, v verse, clock, end int64, words bool, alpha float32) {
+func line(p *ui.Painter, r ui.Rect, size float32, s string, v verse, clock, end int64, words bool, pal songPalette, alpha float32) {
 	total := measure(p, s, size)
 	fill := total
 	if v.Text != "" {
@@ -317,30 +510,59 @@ func line(p *ui.Painter, r ui.Rect, size float32, s string, v verse, clock, end 
 		start -= min(total-r.W, max(0, fill-r.W*.62))
 	}
 	p.Clip(r, 0, func() {
-		p.Text(start, r.Y, s, size, dim.Alpha(alpha))
+		p.Text(start, r.Y, s, size, pal.lyricDim.Alpha(alpha))
 		if fill > 0 {
-			p.Clip(rect(start, r.Y, fill+0.3, r.H), 0, func() { p.Text(start, r.Y, s, size, white.Alpha(alpha)) })
+			p.Clip(rect(start, r.Y, fill+0.3, r.H), 0, func() {
+				p.Text(start, r.Y, s, size, pal.lyricLit.Alpha(alpha))
+			})
 		}
 	})
 }
 
-func bars(p *ui.Painter, x, y float32, playing bool) {
-	now := float64(time.Now().UnixMilli()) / 1000
+func bars(p *ui.Painter, x, y, playAnim float32, pal songPalette, alpha float32) {
+	t := float64(time.Now().UnixNano()) / 1e9
+	freqs := [4]float64{5.2, 6.8, 5.9, 7.4}
+	phases := [4]float64{0.0, 1.7, 3.1, 4.6}
+	maxExtra := [4]float64{10.5, 12.5, 11.5, 9.0}
+	rest := [4]float32{4.5, 8.0, 6.0, 4.5}
 	for i := 0; i < 4; i++ {
-		h := float32(4)
-		if playing {
-			h += float32(math.Abs(math.Sin(now*float64(4+i)+float64(i)*1.4)) * 13)
+		w1 := 0.5 + 0.5*math.Sin(t*freqs[i]+phases[i])
+		w2 := 0.5 + 0.5*math.Sin(t*freqs[i]*0.57+phases[i]*1.9+1.1)
+		amp := w1*0.65 + w2*0.35
+		amp = amp * amp * (3 - 2*amp)
+		h := rest[i] + float32(amp*maxExtra[i])*playAnim
+		barRect := rect(x+5.5*float32(i), y-h/2, 3, h)
+		baseCol := pal.accent.MixOklab(pal.accent2, float32(i)/3)
+		topCol := baseCol.MixOklab(white, 0.24)
+		if pal.hasArt && playAnim > 0.05 {
+			p.Shadow(barRect, 1.5, 0, 0, 5, 0, baseCol.Alpha(0.34*playAnim*alpha))
 		}
-		p.Fill(rect(x+5*float32(i), y-h/2, 3, h), mint, 1.5)
+		p.FillGradient(barRect, ui.LinearGradient{
+			From:  topCol.Alpha(alpha),
+			To:    baseCol.Alpha(alpha),
+			Angle: 180,
+			Oklab: true,
+		}, 1.5)
 	}
 }
 
-func ring(p *ui.Painter, x, y float32, pos, duration int64) {
-	p.Stroke(rect(x-8, y-8, 16, 16), dim, 8, 2)
-	for i := 0; i < 60 && duration > 0 && int64(i)*duration < pos*60; i++ {
-		angle := float64(i) * math.Pi / 30
-		p.Fill(rect(x-1+float32(7*math.Sin(angle)), y-1-float32(7*math.Cos(angle)), 2, 2), mint, 1)
+func ring(p *ui.Painter, x, y float32, pos, duration int64, pal songPalette) {
+	const rad float32 = 7.5
+	const strokeW float32 = 2.0
+	p.Stroke(rect(x-rad-strokeW/2, y-rad-strokeW/2, (rad+strokeW/2)*2, (rad+strokeW/2)*2), pal.trackBg, rad+strokeW/2, strokeW)
+	if duration <= 0 || pos <= 0 {
+		return
 	}
+	frac := clamp32(float32(pos)/float32(duration), 0, 1)
+	strokeArc(p, x, y, rad, -90, 360*frac, strokeW, pal.accent)
+	ang := float64(-90+360*frac) * math.Pi / 180
+	hx := x + rad*float32(math.Cos(ang))
+	hy := y + rad*float32(math.Sin(ang))
+	head := rect(hx-1.5, hy-1.5, 3, 3)
+	if pal.hasArt {
+		p.Shadow(head, 1.5, 0, 0, 4, 0, pal.accent.Alpha(0.45))
+	}
+	p.Fill(head, pal.accent2.MixOklab(white, 0.35), 1.5)
 }
 
 func stamp(ms int64) string { return fmt.Sprintf("%d:%02d", ms/60000, ms/1000%60) }
@@ -365,79 +587,85 @@ func nudgeOffset(at time.Time, dir float32) float32 {
 	return dir * float32(math.Sin(d/0.24*math.Pi)) * 3.5
 }
 
-func (a *app) card(p *ui.Painter, x, y float32, pos int64, v verse, clock, end int64, alpha float32, playing bool, playAnim float32, btnHover, btnScale [3]float32) {
+func (a *app) card(p *ui.Painter, x, y float32, pos int64, lyric string, v verse, clock, end int64, alpha, playAnim, seekAnim float32, pal songPalette, btnHover, btnScale [3]float32, skipLyrics bool) {
 	t := a.track
 	title, artist := t.title, t.artist
 	if title == "" {
 		title = "WinIslandPlus"
 		artist = "点击托盘图标打开设置"
 	}
-	p.Clip(rect(x+94, y+12, 196, 43), 0, func() {
-		p.Text(x+94, y+13, title, 16, white.Alpha(alpha))
-		p.Text(x+94, y+35, artist, 12, dim.Alpha(alpha))
+	p.Clip(rect(x+94, y+12, 206, 43), 0, func() {
+		p.Text(x+94, y+13, title, 16, pal.titleText.Alpha(alpha))
+		p.Text(x+94, y+35, artist, 12, pal.subText.Alpha(alpha))
 	})
-	bars(p, x+298, y+29, playing)
-	hasMsg := time.Now().Before(a.expires)
-	lyric := v.Text
-	if lyric == "" {
-		lyric = a.lyrics.Source
-	}
-	if hasMsg {
-		lyric = a.message
-		v = verse{}
-	}
-	// Two-line lyrics: current line full + next line partial peek + bottom feathering.
-	if !hasMsg && v.Text != "" {
-		n, _ := a.lyrics.current(end)
-		if n.At > v.At {
-			p.Clip(rect(x+94, y+53, 224, 24), 0, func() {
-				line(p, rect(x+94, y+53, 224, 17), 12.5, lyric, v, clock, end, a.cfg.Highlight, alpha)
-				p.Text(x+94, y+69, n.Text, 12.5, lyricNext.Alpha(alpha))
-				p.FillGradient(rect(x+94, y+64, 224, 13), ui.LinearGradient{
-					From:  black.Alpha(0),
-					To:    black.Alpha(alpha),
-					Angle: 180,
-				}, 0)
-			})
-		} else {
-			line(p, rect(x+94, y+53, 224, 18), 12.5, lyric, v, clock, end, a.cfg.Highlight, alpha)
-		}
-	} else {
-		line(p, rect(x+94, y+53, 224, 18), 12.5, lyric, v, clock, end, a.cfg.Highlight, alpha)
+	bars(p, x+309, y+29, playAnim, pal, alpha)
+	if !skipLyrics {
+		line(p, rect(x+94, y+53, 234, 18), 12.5, lyric, v, clock, end, a.cfg.Highlight, pal, alpha)
 	}
 
-	p.Text(x+17, y+93, stamp(pos), 11, dim.Alpha(alpha))
-	p.Text(x+288, y+93, "−"+stamp(max(0, t.duration-pos)), 11, dim.Alpha(alpha))
-	p.Fill(rect(x+54, y+99, 228, 4), ui.Hex("#414146").Alpha(alpha), 2)
+	leftTime := stamp(pos)
+	rightTime := "−" + stamp(max(0, t.duration-pos))
+	p.Text(x+18, y+92.5, leftTime, 11, pal.subText.Alpha(0.90*alpha))
+	rw := measure(p, rightTime, 11)
+	p.Text(x+330-rw, y+92.5, rightTime, 11, pal.subText.Alpha(0.90*alpha))
+
+	trackRect := rect(x+55, y+99, 232, 4)
+	p.Fill(trackRect, pal.trackBg.Alpha(alpha), 2)
 	if t.duration > 0 {
-		w := 228 * float32(pos) / float32(t.duration)
-		p.Fill(rect(x+54, y+99, w, 4), white.Alpha(alpha), 2)
-		if a.seeking {
-			p.Fill(rect(x+49+w, y+96, 10, 10), white.Alpha(alpha), 5)
+		frac := clamp32(float32(pos)/float32(t.duration), 0, 1)
+		w := trackRect.W * frac
+		if w > 0.5 {
+			fillRect := rect(trackRect.X, trackRect.Y, w, 4)
+			if pal.hasArt {
+				energy := clamp32(playAnim, 0, 1)
+				p.Shadow(fillRect, 2, 0, 0, 6+2*energy, 0, pal.accent.Alpha((0.28+0.14*energy+0.14*seekAnim)*alpha))
+			}
+			p.FillGradient(fillRect, ui.LinearGradient{
+				From:  pal.accent2.Alpha(alpha),
+				To:    pal.accent.Alpha(alpha),
+				Angle: 90,
+				Oklab: true,
+			}, 2)
 		}
+		knob := 6 + 5*seekAnim
+		kx := trackRect.X + w
+		ky := trackRect.Y + 2
+		knobRect := rect(kx-knob/2, ky-knob/2, knob, knob)
+		if pal.hasArt || seekAnim > 0.05 {
+			p.Shadow(knobRect, knob/2, 0, 0, 5+4*seekAnim, 0, pal.accent.Alpha((0.35+0.30*seekAnim)*alpha))
+		}
+		p.Fill(knobRect, pal.titleText.Alpha((0.88+0.12*seekAnim)*alpha), knob/2)
 	}
 
 	cy := y + 138
 	for i := 0; i < 3; i++ {
 		cx := ctrlCenter(x, i+1)
 		sc := btnScale[i]
-		bgAlpha := btnHover[i] * 0.11 * alpha
 		p.Transform(ui.Scaling(sc, sc), cx, cy, func() {
-			if bgAlpha > 0.004 {
-				p.Fill(rect(cx-34, cy-21, 68, 42), white.Alpha(bgAlpha), 13)
+			if i == 1 {
+				// Center play/pause subtle glass puck so controls feel grounded over the ambient glow.
+				puck := rect(cx-22, cy-22, 44, 44)
+				puckBg := (0.09 + 0.09*btnHover[i]) * alpha
+				p.Fill(puck, pal.btnHover.Alpha(puckBg), 22)
+				p.Stroke(puck, pal.rimLight.Alpha((0.12+0.18*btnHover[i])*alpha), 22, 1)
+			} else if bgAlpha := btnHover[i] * 0.15 * alpha; bgAlpha > 0.004 {
+				pill := rect(cx-30, cy-20, 60, 40)
+				p.Fill(pill, pal.btnHover.Alpha(bgAlpha), 14)
+				p.Stroke(pill, white.Alpha(btnHover[i]*0.10*alpha), 14, 1)
 			}
+			glyphCol := pal.ctrlGlyph
 			switch i {
 			case 0: // Previous
 				nx := cx + nudgeOffset(a.prevClick, -1)
-				vectorTriangle(p, nx-4.5, cy, -1, 4.5, 6.5, white.Alpha(alpha))
-				vectorTriangle(p, nx+4.5, cy, -1, 4.5, 6.5, white.Alpha(alpha))
+				vectorTriangle(p, nx-4.5, cy, -1, 4.5, 6.5, glyphCol.Alpha(alpha))
+				vectorTriangle(p, nx+4.5, cy, -1, 4.5, 6.5, glyphCol.Alpha(alpha))
 			case 1: // Play / Pause smooth crossfade + rotate + scale
 				playO := max(0, min(1, 1-playAnim)) * alpha
 				if playO > 0.01 {
 					ps := 0.5 + 0.5*(1-playAnim)
 					pr := 60 * playAnim
 					p.Transform(ui.Scaling(ps, ps).Then(ui.Rotation(pr)), cx, cy, func() {
-						vectorTriangle(p, cx+1.5, cy, 1, 8, 9.5, white.Alpha(playO))
+						vectorTriangle(p, cx+1.5, cy, 1, 8, 9.5, glyphCol.Alpha(playO))
 					})
 				}
 				pauseO := max(0, min(1, playAnim)) * alpha
@@ -445,14 +673,14 @@ func (a *app) card(p *ui.Painter, x, y float32, pos int64, v verse, clock, end i
 					ps := 0.5 + 0.5*playAnim
 					pr := -60 * (1 - playAnim)
 					p.Transform(ui.Scaling(ps, ps).Then(ui.Rotation(pr)), cx, cy, func() {
-						p.Fill(rect(cx-8, cy-9.5, 5.5, 19), white.Alpha(pauseO), 2)
-						p.Fill(rect(cx+2.5, cy-9.5, 5.5, 19), white.Alpha(pauseO), 2)
+						p.Fill(rect(cx-7.5, cy-9, 5, 18), glyphCol.Alpha(pauseO), 2.2)
+						p.Fill(rect(cx+2.5, cy-9, 5, 18), glyphCol.Alpha(pauseO), 2.2)
 					})
 				}
 			case 2: // Next
 				nx := cx + nudgeOffset(a.nextClick, 1)
-				vectorTriangle(p, nx-4.5, cy, 1, 4.5, 6.5, white.Alpha(alpha))
-				vectorTriangle(p, nx+4.5, cy, 1, 4.5, 6.5, white.Alpha(alpha))
+				vectorTriangle(p, nx-4.5, cy, 1, 4.5, 6.5, glyphCol.Alpha(alpha))
+				vectorTriangle(p, nx+4.5, cy, 1, 4.5, 6.5, glyphCol.Alpha(alpha))
 			}
 		})
 	}

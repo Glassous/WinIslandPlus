@@ -43,6 +43,13 @@ type app struct {
 	loadErr                   error
 	track                     track
 	cover, logo               *ui.Bitmap
+	ambient, ambientPrev      *ui.Bitmap
+	paletteInit               bool
+	paletteFrom, paletteTo    songPalette
+	paletteAt                 time.Time
+	glowPhase                 float64
+	lastFrame                 time.Time
+	hoverSeek                 bool
 	actions                   chan command
 	lyrics                    lyrics
 	cancel                    context.CancelFunc
@@ -256,11 +263,13 @@ func (a *app) receive(t track, status string) {
 			a.setExpanded(false, a.openSource)
 		}
 		a.track = t
-		if changed || old.art != t.art {
+		hasMediaChanged := (t.title == "") != (old.title == "")
+		if changed || old.art != t.art || hasMediaChanged {
 			a.cover = a.logo
 			if t.art != nil {
 				a.cover = ui.NewBitmap(t.art)
 			}
+			a.updatePalette(t)
 		}
 		a.visibility()
 		if needsLyricsLookup(old, t) {
