@@ -1,5 +1,7 @@
 release/*
 !release/.gitkeep
+cmd/setup/payload/*
+!cmd/setup/payload/.gitkeep
 *.exe
 *.syso
 *.test
