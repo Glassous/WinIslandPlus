@@ -89,3 +89,79 @@ func TestNeedsLyricsLookup(t *testing.T) {
 		t.Fatal("small duration jitter should not re-trigger lookup")
 	}
 }
+
+func TestStageColorDistinct(t *testing.T) {
+	stages := []string{"idle", "thinking", "tool", "waiting", "done"}
+	seen := make(map[string]string)
+	for _, s := range stages {
+		c := stageColor(s)
+		key := string(rune(c.R)) + "," + string(rune(c.G)) + "," + string(rune(c.B))
+		if prev, ok := seen[key]; ok {
+			t.Fatalf("stage %q shares color with %q", s, prev)
+		}
+		seen[key] = s
+	}
+}
+
+func TestHasQuotaRing(t *testing.T) {
+	u5 := 35.0
+	uw := 72.0
+	cost := 0.6
+
+	if !(harness{Source: sourceCodex, Quota5hUsed: &u5, QuotaWeekUsed: &uw}).hasQuotaRing() {
+		t.Fatal("expected quota ring for 5h+weekly quota")
+	}
+	if !(harness{Source: sourceCodex, Quota5hUsed: &u5}).hasQuotaRing() {
+		t.Fatal("expected quota ring for 5h-only quota")
+	}
+	if (harness{Source: sourceTrae, SessionCost: &cost, Currency: "积分"}).hasQuotaRing() {
+		t.Fatal("expected no quota ring for credits-only agent")
+	}
+	if (harness{Source: sourceAntigravity}).hasQuotaRing() {
+		t.Fatal("expected no quota ring when quota fetch failed")
+	}
+	if !(harness{Source: sourceGrok, periodUsage: &periodQuota{used: 20}}).hasQuotaRing() {
+		t.Fatal("expected quota ring for desktop period percentage quota")
+	}
+	bad := 150.0
+	if (harness{Source: sourceCodex, Quota5hUsed: &bad}).hasQuotaRing() {
+		t.Fatal("expected no quota ring for invalid quota value")
+	}
+}
+
+func TestMeasureAgentPillWidthSymmetric(t *testing.T) {
+	u5 := 37.0
+	uw := 24.0
+	h := &harness{Source: sourceCodex, Stage: "thinking", Quota5hUsed: &u5, QuotaWeekUsed: &uw}
+	mockMeasure := func(s string, sz float32) float32 {
+		return float32(len([]rune(s))) * sz * 0.55
+	}
+	wQuota := measureAgentPillWidth(agentModes[2], h, true, mockMeasure)
+	if wQuota >= agentPillWidth(agentModes[2], h) {
+		t.Fatalf("expected measured quota pill width (%v) to be tighter than legacy fixed width (%v)", wQuota, agentPillWidth(agentModes[2], h))
+	}
+	wSimple := measureAgentPillWidth(agentModes[3], h, true, mockMeasure)
+	if wSimple != pillPadX*2+pillIconSize+pillRingGap+pillRingSize {
+		t.Fatalf("expected simple quota ring width %v, got %v", pillPadX*2+pillIconSize+pillRingGap+pillRingSize, wSimple)
+	}
+	wIcon := measureAgentPillWidth(agentModes[4], h, true, mockMeasure)
+	if wIcon != pillPadX*2+pillIconSize {
+		t.Fatalf("expected symmetric icon-only width %v, got %v", pillPadX*2+pillIconSize, wIcon)
+	}
+}
+
+func TestSimpleQuotaKeepsMediaPillFull(t *testing.T) {
+	u5 := 40.0
+	a := &app{track: track{title: "Song"}}
+	sources := []*harness{
+		{Source: sourceCodex, Stage: "thinking", Quota5hUsed: &u5},
+	}
+	cfg := config{Placement: placements[0], Style: styles[1], AgentMode: agentModes[3], PillWidth: 68}
+	tgt := a.computeTargetsMulti(cfg, 68, 68, false, "", sources)
+	if tgt.mediaCircle {
+		t.Fatal("expected media island to stay full pill in simple quota mode")
+	}
+	if tgt.media.W != 68 {
+		t.Fatalf("expected full media pill width 68, got %v", tgt.media.W)
+	}
+}

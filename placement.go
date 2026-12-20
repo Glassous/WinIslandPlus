@@ -109,6 +109,10 @@ func anchorCenterX(cfg config, groupW float32) float32 {
 }
 
 func (a *app) computeTargetsMulti(cfg config, base, lyricPillW float32, expanded bool, openSource string, sources []*harness) islandTargets {
+	return a.computeTargetsMultiSized(cfg, base, lyricPillW, expanded, openSource, sources, nil)
+}
+
+func (a *app) computeTargetsMultiSized(cfg config, base, lyricPillW float32, expanded bool, openSource string, sources []*harness, agentWidths []float32) islandTargets {
 	pillH := base / 2
 	pillR := pillH / 2
 	bottom := isBottomAnchored(cfg)
@@ -132,7 +136,12 @@ func (a *app) computeTargetsMulti(cfg config, base, lyricPillW float32, expanded
 	pillWidths := make([]float32, nAgents)
 	openIdx := -1
 	for i, s := range sources {
-		w := agentPillWidth(cfg.AgentMode, s)
+		var w float32
+		if i < len(agentWidths) && agentWidths[i] > 0 {
+			w = agentWidths[i]
+		} else {
+			w = agentPillWidth(cfg.AgentMode, s)
+		}
 		pillWidths[i] = w
 		if openSource != "" && s != nil && s.Source == openSource {
 			openIdx = i
@@ -140,7 +149,7 @@ func (a *app) computeTargetsMulti(cfg config, base, lyricPillW float32, expanded
 	}
 
 	// Determine the pill-row items (all collapsed islands stay on the pill row).
-	mediaAsCircle := hasMedia && nAgents > 0
+	mediaAsCircle := hasMedia && nAgents > 0 && cfg.AgentMode != agentModes[3]
 	rowMediaW := mediaPillW
 	if mediaAsCircle {
 		rowMediaW = pillH

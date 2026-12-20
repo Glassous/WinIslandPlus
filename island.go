@@ -176,7 +176,15 @@ func (a *app) island(c *ui.Context) {
 	}
 
 	sources := a.sources
-	tgt := a.computeTargetsMulti(cfg, base, lyricPillW, a.expanded, a.openSource, sources)
+	agentWidths := make([]float32, len(sources))
+	measureCtx := func(s string, sz float32) float32 {
+		w, _ := c.MeasureText(8192, ui.Span{Text: s, Size: sz})
+		return w
+	}
+	for i, s := range sources {
+		agentWidths[i] = measureAgentPillWidth(cfg.AgentMode, s, a.agentIcon(s.Source) != nil, measureCtx)
+	}
+	tgt := a.computeTargetsMultiSized(cfg, base, lyricPillW, a.expanded, a.openSource, sources, agentWidths)
 	const morphDur = 260 * time.Millisecond
 
 	mx := box.Animate("mx", tgt.media.X, morphDur)

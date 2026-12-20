@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"image"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -154,6 +155,102 @@ func quotaColor(v *float64, fallback ui.Color) ui.Color {
 	return mint
 }
 
+func stageColor(stage string) ui.Color {
+	switch stage {
+	case "waiting":
+		return ui.Hex("#ffbf70")
+	case "tool":
+		return ui.Hex("#a78bfa")
+	case "thinking":
+		return mint
+	case "done":
+		return ui.Hex("#7dd3fc")
+	default:
+		return ui.Hex("#8a8a94")
+	}
+}
+
+func validQuotaPct(v *float64) bool {
+	return v != nil && *v >= 0 && *v <= 100
+}
+
+func (h harness) hasQuotaRing() bool {
+	if validQuotaPct(h.Quota5hUsed) || validQuotaPct(h.QuotaWeekUsed) {
+		return true
+	}
+	return h.desktop() && h.periodUsage != nil && validQuotaPct(&h.periodUsage.used)
+}
+
+func strokeArc(p *ui.Painter, cx, cy, r, startDeg, sweepDeg, width float32, c ui.Color) {
+	if math.Abs(float64(sweepDeg)) < 0.5 {
+		return
+	}
+	steps := int(math.Ceil(math.Abs(float64(sweepDeg)) / 8))
+	if steps < 4 {
+		steps = 4
+	}
+	var path ui.Path
+	for i := 0; i <= steps; i++ {
+		ang := float64(startDeg+sweepDeg*float32(i)/float32(steps)) * math.Pi / 180
+		px := cx + r*float32(math.Cos(ang))
+		py := cy + r*float32(math.Sin(ang))
+		if i == 0 {
+			path.MoveTo(px, py)
+		} else {
+			path.LineTo(px, py)
+		}
+	}
+	path.Cap(ui.RoundCap)
+	p.StrokePath(&path, width, c)
+}
+
+func drawQuotaRing(p *ui.Painter, cx, cy, r float32, h *harness, alpha float32) {
+	if h == nil || !h.hasQuotaRing() {
+		return
+	}
+	const strokeW float32 = 2
+	track := ui.Hex("#3a3a42").Alpha(alpha)
+	has5h := validQuotaPct(h.Quota5hUsed)
+	hasWeek := validQuotaPct(h.QuotaWeekUsed)
+
+	if has5h && hasWeek {
+		// Top half-ring: 5h remaining; bottom half-ring: weekly remaining.
+		const halfStartTop float32 = 198
+		const halfSweep float32 = 144
+		const halfStartBot float32 = 162
+
+		left5h := float32(max(0, min(1, 1-*h.Quota5hUsed/100)))
+		strokeArc(p, cx, cy, r, halfStartTop, halfSweep, strokeW, track)
+		if left5h > 0 {
+			strokeArc(p, cx, cy, r, halfStartTop, halfSweep*left5h, strokeW, quotaColor(h.Quota5hUsed, mint).Alpha(alpha))
+		}
+
+		leftWeek := float32(max(0, min(1, 1-*h.QuotaWeekUsed/100)))
+		strokeArc(p, cx, cy, r, halfStartBot, -halfSweep, strokeW, track)
+		if leftWeek > 0 {
+			strokeArc(p, cx, cy, r, halfStartBot, -halfSweep*leftWeek, strokeW, quotaColor(h.QuotaWeekUsed, mint).Alpha(alpha))
+		}
+		return
+	}
+
+	var used *float64
+	if has5h {
+		used = h.Quota5hUsed
+	} else if hasWeek {
+		used = h.QuotaWeekUsed
+	} else if h.desktop() && h.periodUsage != nil && validQuotaPct(&h.periodUsage.used) {
+		used = &h.periodUsage.used
+	}
+	if used == nil {
+		return
+	}
+	left := float32(max(0, min(1, 1-*used/100)))
+	strokeArc(p, cx, cy, r, -90, 360, strokeW, track)
+	if left > 0 {
+		strokeArc(p, cx, cy, r, -90, 360*left, strokeW, quotaColor(used, mint).Alpha(alpha))
+	}
+}
+
 func (h harness) desktop() bool {
 	switch h.Source {
 	case sourceGrok, sourceTrae, sourceWorkBuddy, sourceQoder:
@@ -187,7 +284,7 @@ func (h harness) pillMetrics(mode string) (primary, secondary string) {
 			return h.quotaGroup + " " + h.quotaShort(), ""
 		}
 		return h.quotaShort(), ""
-	case agentModes[3]: // 精简图标
+	case agentModes[3], agentModes[4]: // 简化额度, 精简图标
 		return "", ""
 	default: // 状态与用量
 		if h.desktop() && h.tokens() == 0 {
@@ -195,6 +292,73 @@ func (h harness) pillMetrics(mode string) (primary, secondary string) {
 		}
 		return h.label(), formatCompactTokens(h.tokens())
 	}
+}
+
+const (
+	pillPadX       float32 = 10
+	pillIconSize   float32 = 14
+	pillIconGap    float32 = 4
+	pillDotSize    float32 = 7
+	pillDotGap     float32 = 4
+	pillSecGap     float32 = 6
+	pillRingGap    float32 = 6
+	pillRingRadius float32 = 6
+	pillRingSize   float32 = 14
+)
+
+func measureAgentPillWidth(mode string, h *harness, hasIcon bool, measureFn func(string, float32) float32) float32 {
+	if h == nil {
+		return pillPadX*2 + pillIconSize
+	}
+	if measureFn == nil {
+		return agentPillWidth(mode, h)
+	}
+	primary, secondary := h.pillMetrics(mode)
+	showDot := mode == agentModes[0]
+	showRing := (mode == agentModes[0] || mode == agentModes[3]) && h.hasQuotaRing()
+
+	if primary == "" && secondary == "" && !showDot && !showRing {
+		return pillPadX*2 + pillIconSize
+	}
+
+	w := pillPadX
+	hasPrev := false
+	if hasIcon {
+		w += pillIconSize
+		hasPrev = true
+	}
+	if showDot {
+		if hasPrev {
+			w += pillIconGap
+		}
+		w += pillDotSize
+		hasPrev = true
+	}
+	if primary != "" {
+		if hasPrev {
+			if showDot {
+				w += pillDotGap
+			} else {
+				w += pillIconGap
+			}
+		}
+		w += measureFn(primary, 11.5)
+		hasPrev = true
+	}
+	if secondary != "" {
+		if hasPrev {
+			w += pillSecGap
+		}
+		w += measureFn(secondary, 10.5)
+		hasPrev = true
+	}
+	if showRing {
+		if hasPrev {
+			w += pillRingGap
+		}
+		w += pillRingSize
+	}
+	return float32(math.Ceil(float64(w + pillPadX)))
 }
 
 func agentPillWidth(mode string, h *harness) float32 {
@@ -218,7 +382,12 @@ func agentPillWidth(mode string, h *harness) float32 {
 			return 238
 		}
 		return 176
-	case agentModes[3]: // 精简图标
+	case agentModes[3]: // 简化额度
+		if h != nil && h.hasQuotaRing() {
+			return pillPadX*2 + pillIconSize + pillRingGap + pillRingSize
+		}
+		return 48
+	case agentModes[4]: // 精简图标
 		return 48
 	default: // 状态与用量
 		return 128
@@ -759,43 +928,61 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph floa
 	rad := min(r.H/2, radius)
 	p.Fill(r, black, rad)
 	p.Clip(r, rad, func() {
-		dot := mint
-		if h.Stage == "waiting" {
-			dot = ui.Hex("#ffbf70")
-		} else if h.Stage == "done" {
-			dot = ui.Hex("#7dd3fc")
-		}
+		dot := stageColor(h.Stage)
 		ico := a.agentIcon(h.Source)
 
 		// Compact pill layer (fades out as morph increases).
 		if morph < 0.7 {
 			alpha := max(0, min(1, 1-morph/0.55))
 			cy := r.Y + r.H/2
-			px := r.X + 10
-			if ico != nil && alpha > 0.2 {
-				p.Image(ico, rect(px, cy-7, 14, 14), ui.Contain)
-				px += 18
-			}
-			p.Fill(rect(px, cy-3.5, 7, 7), dot.Alpha(alpha), 3.5)
-			px += 11
+			showDot := mode == agentModes[0]
+			showRing := (mode == agentModes[0] || mode == agentModes[3]) && h.hasQuotaRing()
 			primary, secondary := h.pillMetrics(mode)
 			if r.W <= 50 {
 				primary, secondary = "", ""
 			}
-			if primary != "" {
-				tc := white.Alpha(alpha)
-				if mode == agentModes[2] {
-					used := h.mostUsed()
-					if used == nil && h.periodUsage != nil {
-						used = &h.periodUsage.used
-					}
-					tc = quotaColor(used, white).Alpha(alpha)
-				}
-				p.Text(px, cy-8, primary, 11.5, tc)
+			minRingW := pillPadX*2 + pillIconSize + pillRingGap + pillRingSize - 2
+			if mode == agentModes[0] && r.W <= 60 || mode == agentModes[3] && r.W < minRingW {
+				showRing = false
 			}
-			if secondary != "" && r.W > 96 {
-				tw := measure(p, secondary, 10.5)
-				p.Text(r.X+r.W-tw-11, cy-7, secondary, 10.5, dim.Alpha(alpha))
+			iconOnly := primary == "" && secondary == "" && !showDot && !showRing
+			px := r.X + pillPadX
+			if iconOnly {
+				if ico != nil && alpha > 0.2 {
+					p.Image(ico, rect(r.X+(r.W-pillIconSize)/2, cy-pillIconSize/2, pillIconSize, pillIconSize), ui.Contain)
+				}
+			} else {
+				if ico != nil && alpha > 0.2 {
+					p.Image(ico, rect(px, cy-pillIconSize/2, pillIconSize, pillIconSize), ui.Contain)
+					px += pillIconSize + pillIconGap
+				}
+				if showDot {
+					p.Fill(rect(px, cy-pillDotSize/2, pillDotSize, pillDotSize), dot.Alpha(alpha), pillDotSize/2)
+					px += pillDotSize + pillDotGap
+				}
+				if primary != "" {
+					tc := white.Alpha(alpha)
+					if mode == agentModes[0] {
+						tc = dot.Alpha(alpha)
+					} else if mode == agentModes[2] {
+						used := h.mostUsed()
+						if used == nil && h.periodUsage != nil {
+							used = &h.periodUsage.used
+						}
+						tc = quotaColor(used, white).Alpha(alpha)
+					}
+					p.Text(px, cy-8, primary, 11.5, tc)
+				}
+				rightX := r.X + r.W - pillPadX
+				if showRing {
+					ringCX := rightX - pillRingSize/2
+					drawQuotaRing(p, ringCX, cy, pillRingRadius, h, alpha)
+					rightX -= pillRingSize + pillRingGap
+				}
+				if secondary != "" && r.W > 78 {
+					tw := measure(p, secondary, 10.5)
+					p.Text(rightX-tw, cy-7, secondary, 10.5, dim.Alpha(alpha))
+				}
 			}
 		}
 

@@ -22,7 +22,7 @@ const (
 var root = filepath.Join(os.Getenv("LOCALAPPDATA"), appName)
 var placements = []string{"顶部居中", "左上角", "右上角", "底部居中", "自定义"}
 var styles = []string{"歌词", "频谱", "进度环"}
-var agentModes = []string{"状态与用量", "上下文长度", "额度 (5h/周)", "精简图标"}
+var agentModes = []string{"状态与用量", "上下文长度", "额度 (5h/周)", "简化额度", "精简图标"}
 
 type config struct {
 	DshEnabled, CodexEnabled, AntigravityEnabled, ClaudeEnabled   bool
