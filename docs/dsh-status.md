@@ -45,5 +45,11 @@
 | Codex（ChatGPT Work） | `%USERPROFILE%\.codex\sessions\YYYY\MM\DD\rollout-*.jsonl` | `%LOCALAPPDATA%\WinIslandPlus\codex-status.json` |
 | Antigravity | `%USERPROFILE%\.gemini\antigravity\brain\*\.system_generated\logs\transcript.jsonl` | `%LOCALAPPDATA%\WinIslandPlus\antigravity-status.json` |
 | Claude Code | `%USERPROFILE%\.claude\projects\*\*.jsonl` | `%LOCALAPPDATA%\WinIslandPlus\claude-status.json` |
+| Grok Build（Cursor） | `%APPDATA%\Cursor\User\globalStorage\state.vscdb` 和 `%USERPROFILE%\.grok\agent-host-daemon` | `%LOCALAPPDATA%\WinIslandPlus\cursor-status.json` |
+| WorkBuddy CN | `%USERPROFILE%\.workbuddy\projects\*\*.jsonl` 和 `.workbuddy\workbuddy.db` | `%LOCALAPPDATA%\WinIslandPlus\workbuddy-status.json` |
+| Trae CN | `%APPDATA%\Trae CN\logs\*\window*\renderer.log` | `%LOCALAPPDATA%\WinIslandPlus\trae-status.json` |
+| Qoder CN | `%USERPROFILE%\.qoder-cn\projects\*\*.jsonl` | `%LOCALAPPDATA%\WinIslandPlus\qoder-status.json` |
 
-多个工具同时运行时，岛体按 `waiting > tool > thinking > done > idle`（同级按更新时间最新者）自动展示当前活跃工具；展开状态岛后，点击右上角来源标签（如 `Codex 1/2`）可循环切换固定来源。
+多个工具同时运行时，每个工具有独立的胶囊。单击胶囊展开对应卡片。空间不足时优先保留正在等待确认和执行任务的工具信息，其他胶囊可收为图标。
+
+状态文件可以只覆盖一部分字段。可选的 `Quota5hUsed`、`QuotaWeekUsed` 分别为 5 小时和 7 天内的**已用百分比**（0–100），界面自动换算为剩余百分比。`Quota5hReset` 和 `QuotaWeekReset` 使用 Unix 秒。只提供积分消费记录时，用 `SessionCost` 和 `Currency` 表示，不能据此推算账户剩余额度。

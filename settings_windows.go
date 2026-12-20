@@ -25,14 +25,15 @@ var styles = []string{"歌词", "频谱", "进度环"}
 var agentModes = []string{"状态与用量", "上下文长度", "额度 (5h/周)", "精简图标"}
 
 type config struct {
-	DshEnabled, CodexEnabled, AntigravityEnabled, ClaudeEnabled bool
-	AgentMode                                                   string
-	PillWidth, AnchorX, AnchorY                                 float64
-	Monitor                                                     int64
-	Placement, Style                                            string
-	Persistent, PauseCollapse, IdleCollapse, Highlight, Online  bool
-	IdleSeconds                                                 float64
-	Offset                                                      map[string]int
+	DshEnabled, CodexEnabled, AntigravityEnabled, ClaudeEnabled   bool
+	GrokBuildEnabled, WorkBuddyEnabled, TraeEnabled, QoderEnabled bool
+	AgentMode                                                     string
+	PillWidth, AnchorX, AnchorY                                   float64
+	Monitor                                                       int64
+	Placement, Style                                              string
+	Persistent, PauseCollapse, IdleCollapse, Highlight, Online    bool
+	IdleSeconds                                                   float64
+	Offset                                                        map[string]int
 }
 
 func load() (config, error) {
@@ -41,6 +42,10 @@ func load() (config, error) {
 		CodexEnabled:       true,
 		AntigravityEnabled: true,
 		ClaudeEnabled:      true,
+		GrokBuildEnabled:   true,
+		WorkBuddyEnabled:   true,
+		TraeEnabled:        true,
+		QoderEnabled:       true,
 		AgentMode:          agentModes[0],
 		PillWidth:          68,
 		AnchorX:            0.5,
@@ -239,6 +244,9 @@ func (a *app) save(d *draft) error {
 		d.cfg.CodexEnabled != a.cfg.CodexEnabled ||
 		d.cfg.AntigravityEnabled != a.cfg.AntigravityEnabled ||
 		d.cfg.ClaudeEnabled != a.cfg.ClaudeEnabled
+	for _, agent := range desktopAgents {
+		harnessChanged = harnessChanged || *agent.enabled(&d.cfg) != *agent.enabled(&a.cfg)
+	}
 	onlineChanged := d.cfg.Online != a.cfg.Online
 	a.cfg = d.cfg
 	a.loadErr = nil
@@ -355,6 +363,9 @@ func (a *app) preferences(c *ui.Context, d *draft) {
 					toggle("Codex (ChatGPT Work)", &d.cfg.CodexEnabled)
 					toggle("Antigravity", &d.cfg.AntigravityEnabled)
 					toggle("Claude Code", &d.cfg.ClaudeEnabled)
+					for _, agent := range desktopAgents {
+						toggle(agent.label, agent.enabled(&d.cfg))
+					}
 				})
 				if oldMode != d.cfg.AgentMode {
 					a.win.Invalidate()

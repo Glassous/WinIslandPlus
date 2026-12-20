@@ -50,7 +50,16 @@
 | Antigravity | 从本机运行中的 Hub 读取 Gemini 和 Claude/GPT 两组额度。折叠时按最近会话模型选择，无法识别时优先显示 Gemini，展开可查看两组 | 1 分钟 |
 | Claude Code | 用本地 Claude OAuth 登录凭据查询账户的 5 小时和整周额度 | 5 分钟 |
 
-仅在启用对应工具并检测到它活跃时查询。Codex 和 Claude 的 HTTPS 请求优先使用 `HTTPS_PROXY`，未设置时读取 Windows 手动代理。Antigravity 直接连接本机，需要客户端支持 `RetrieveUserQuotaSummary`。使用 API Key 或没有可用订阅额度时，服务可能不返回这些数据。
+Grok Build、WorkBuddy CN、Trae CN 和 Qoder CN 也有独立开关。它们提供的数据不同，折叠栏会区分账户剩余额度和已用积分。
+
+| 客户端 | 可显示的数据 |
+| --- | --- |
+| Grok Build（Cursor） | 最近会话状态、模型和上下文。每 2 分钟用 Cursor 登录凭据查询本期套餐剩余比例。只有明确为 5 小时或 7 天的周期才归入对应窗口 |
+| WorkBuddy CN | 工具、模型、输入和输出、缓存命中、上下文与最近会话已用积分 |
+| Trae CN | 任务状态、模型、工具与最近一轮已用积分 |
+| Qoder CN | 工具、模型、上下文占比、最近会话已用积分和客户端提供的 token 计数 |
+
+仅在启用对应工具并检测到它活跃时查询。Codex、Claude 和 Grok Build 的 HTTPS 请求优先使用 `HTTPS_PROXY`，未设置时读取 Windows 手动代理。Antigravity 直接连接本机，需要客户端支持 `RetrieveUserQuotaSummary`。三个国内版客户端只读取本机会话数据。遇到账户接口不可用或客户端未提供额度时，展开卡片会标明缺失信息。空间不足时，系统优先将较久未活动的状态岛收为图标，仍可单击展开。详见[状态文件与数据来源](docs/dsh-status.md)。
 
 ### 窗口与系统集成
 

@@ -130,18 +130,13 @@ func (a *app) computeTargetsMulti(cfg config, base, lyricPillW float32, expanded
 
 	// Calculate collapsed pill widths for all active agents.
 	pillWidths := make([]float32, nAgents)
-	totalAgentsW := float32(0)
 	openIdx := -1
 	for i, s := range sources {
 		w := agentPillWidth(cfg.AgentMode, s)
 		pillWidths[i] = w
-		totalAgentsW += w
 		if openSource != "" && s != nil && s.Source == openSource {
 			openIdx = i
 		}
-	}
-	if nAgents > 1 {
-		totalAgentsW += pillGap * float32(nAgents-1)
 	}
 
 	// Determine the pill-row items (all collapsed islands stay on the pill row).
@@ -168,6 +163,27 @@ func (a *app) computeTargetsMulti(cfg config, base, lyricPillW float32, expanded
 			pillRowW += pillGap
 		}
 		pillRowW += rowMediaW
+	}
+
+	// Keep every source clickable when many agents are running. Reduce the
+	// least active pills first, preserving the original left-to-right order.
+	const iconWidth = 48
+	for pillRowW > width-2*edgeMargin {
+		idx := -1
+		for i, h := range sources {
+			if i == openIdx || pillWidths[i] <= iconWidth {
+				continue
+			}
+			if idx < 0 || stageRank(h.Stage) < stageRank(sources[idx].Stage) ||
+				(stageRank(h.Stage) == stageRank(sources[idx].Stage) && h.UpdatedAtMs < sources[idx].UpdatedAtMs) {
+				idx = i
+			}
+		}
+		if idx < 0 {
+			break
+		}
+		pillRowW -= pillWidths[idx] - iconWidth
+		pillWidths[idx] = iconWidth
 	}
 
 	refW := pillRowW

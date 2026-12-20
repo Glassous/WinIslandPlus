@@ -55,6 +55,7 @@ func (w *quotaWindows) overlay(other quotaWindows) {
 
 type quotaSnapshot struct {
 	quotaWindows
+	period     *periodQuota
 	thirdParty quotaWindows // Antigravity's shared Claude/GPT pool
 	PlanType   string
 	FetchedAt  time.Time
@@ -222,14 +223,18 @@ func (p *quotaPoller) refresh(ctx context.Context, now time.Time, path string, i
 	if !modified.Equal(p.modified) {
 		*p = quotaPoller{modified: modified}
 	}
+	if modified.IsZero() {
+		return quotaSnapshot{}
+	}
+	return p.poll(ctx, now, path, interval, fetch)
+}
+
+func (p *quotaPoller) poll(ctx context.Context, now time.Time, path string, interval time.Duration, fetch quotaFetch) quotaSnapshot {
 	select {
 	case result := <-p.pending:
 		p.pending = nil
 		p.accept(result, now, interval)
 	default:
-	}
-	if modified.IsZero() {
-		return quotaSnapshot{}
 	}
 	if p.pending == nil && !now.Before(p.next) {
 		ch := make(chan quotaResult, 1)
@@ -245,6 +250,9 @@ func (p *quotaPoller) refresh(ctx context.Context, now time.Time, path string, i
 	}
 	q.quotaWindows = q.validAt(now)
 	q.thirdParty = q.thirdParty.validAt(now)
+	if q.period != nil && q.period.reset > 0 && q.period.reset <= now.Unix() {
+		q.period = nil
+	}
 	return q
 }
 
@@ -260,6 +268,11 @@ func (p *quotaPoller) accept(r quotaResult, now time.Time, interval time.Duratio
 		return
 	}
 	p.cached = r.snapshot
+	if q := p.cached.period; q != nil {
+		if t := time.Unix(q.reset, 0); t.After(now) && t.Before(p.next) {
+			p.next = t
+		}
+	}
 	for _, w := range []quotaWindows{p.cached.quotaWindows, p.cached.thirdParty} {
 		for _, reset := range []int64{w.Quota5hReset, w.QuotaWeekReset} {
 			if t := time.Unix(reset, 0); t.After(now) && t.Before(p.next) {

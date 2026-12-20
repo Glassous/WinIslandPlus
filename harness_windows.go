@@ -3,7 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
-	_ "embed"
+	"embed"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -18,6 +18,9 @@ import (
 	"github.com/klauspost/compress/zstd"
 	"golang.org/x/sys/windows"
 )
+
+//go:embed assets/icons/grok-build.png assets/icons/workbuddy.png assets/icons/trae.png assets/icons/qoder.png
+var desktopIcons embed.FS
 
 //go:embed assets/icons/dsh.png
 var dshIconPNG []byte
@@ -46,6 +49,10 @@ func (a *app) loadAgentIcons() {
 		sourceAntigravity: decodeIconBitmap(antigravityIconPNG),
 		sourceClaude:      decodeIconBitmap(claudeIconPNG),
 	}
+	for _, agent := range desktopAgents {
+		data, _ := desktopIcons.ReadFile("assets/icons/" + agent.icon + ".png")
+		a.agentIcons[agent.id] = decodeIconBitmap(data)
+	}
 }
 
 func (a *app) agentIcon(source string) *ui.Bitmap {
@@ -62,6 +69,8 @@ type harness struct {
 	InputTokens, OutputTokens, CacheReadTokens         int64
 	ContextUsed, ContextWindow                         int64
 	quotaWindows
+	contextPercent            *float64
+	periodUsage               *periodQuota
 	quotaGroup, otherGroup    string
 	otherQuota                quotaWindows
 	PlanType                  string
@@ -81,6 +90,9 @@ func formatCompactTokens(n int64) string {
 }
 
 func (h harness) contextShort() string {
+	if h.contextPercent != nil && h.ContextWindow == 0 {
+		return fmt.Sprintf("%.1f%%", *h.contextPercent)
+	}
 	if h.ContextUsed <= 0 && h.ContextWindow <= 0 {
 		return "--"
 	}
@@ -91,6 +103,9 @@ func (h harness) contextShort() string {
 }
 
 func (h harness) contextLong() string {
+	if h.contextPercent != nil && h.ContextWindow == 0 {
+		return "上下文 " + h.contextShort()
+	}
 	if h.ContextUsed <= 0 && h.ContextWindow <= 0 {
 		return ""
 	}
@@ -139,11 +154,35 @@ func quotaColor(v *float64, fallback ui.Color) ui.Color {
 	return mint
 }
 
+func (h harness) desktop() bool {
+	switch h.Source {
+	case sourceGrok, sourceTrae, sourceWorkBuddy, sourceQoder:
+		return true
+	}
+	return false
+}
+
+func (h harness) periodLabel() string {
+	if h.periodUsage != nil {
+		return "本期剩余 " + remainingPct(&h.periodUsage.used)
+	}
+	return "额度不可用"
+}
+
 func (h harness) pillMetrics(mode string) (primary, secondary string) {
 	switch mode {
 	case agentModes[1]: // 上下文长度
 		return h.contextShort(), ""
 	case agentModes[2]: // 额度 (5h/周)
+		if h.desktop() && !h.hasQuota() {
+			if h.Source == sourceGrok && h.periodUsage != nil {
+				return h.periodLabel(), ""
+			}
+			if h.SessionCost != nil {
+				return h.money(), ""
+			}
+			return h.sourceLabel(), ""
+		}
 		if h.quotaGroup != "" {
 			return h.quotaGroup + " " + h.quotaShort(), ""
 		}
@@ -151,6 +190,9 @@ func (h harness) pillMetrics(mode string) (primary, secondary string) {
 	case agentModes[3]: // 精简图标
 		return "", ""
 	default: // 状态与用量
+		if h.desktop() && h.tokens() == 0 {
+			return h.label(), ""
+		}
 		return h.label(), formatCompactTokens(h.tokens())
 	}
 }
@@ -163,6 +205,15 @@ func agentPillWidth(mode string, h *harness) float32 {
 		}
 		return 88
 	case agentModes[2]: // 额度 (5h/周)
+		if h != nil && h.desktop() && !h.hasQuota() {
+			if h.SessionCost != nil {
+				return 155
+			}
+			if h.periodUsage != nil {
+				return 144
+			}
+			return 134
+		}
 		if h != nil && h.Source == sourceAntigravity {
 			return 238
 		}
@@ -185,6 +236,11 @@ func (h harness) sourceLabel() string {
 	case sourceDsh:
 		return "DSH"
 	default:
+		for _, d := range desktopAgents {
+			if d.id == h.Source {
+				return d.label
+			}
+		}
 		return "DSH"
 	}
 }
@@ -218,7 +274,11 @@ func (h harness) money() string {
 	}
 	var items []string
 	if h.SessionCost != nil {
-		items = append(items, "会话 "+part(h.SessionCost, h.Currency))
+		prefix := "会话 "
+		if h.Source == sourceTrae && h.Currency == "积分" {
+			prefix = "本轮 "
+		}
+		items = append(items, prefix+part(h.SessionCost, h.Currency))
 	}
 	if h.Balance != nil && (h.AuthMode == "official" || h.AuthMode == "web") {
 		items = append(items, "余额 "+part(h.Balance, h.BalanceCurrency))
@@ -226,7 +286,7 @@ func (h harness) money() string {
 	return strings.Join(items, "    ")
 }
 func detectRunningAgents() agentFlags {
-	var flags agentFlags
+	flags := agentFlags{desktop: make(map[string]bool)}
 	snap, e := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if e != nil {
 		return flags
@@ -235,7 +295,8 @@ func detectRunningAgents() agentFlags {
 	var p windows.ProcessEntry32
 	p.Size = uint32(unsafe.Sizeof(p))
 	for e = windows.Process32First(snap, &p); e == nil; e = windows.Process32Next(snap, &p) {
-		switch strings.ToLower(windows.UTF16ToString(p.ExeFile[:])) {
+		name := strings.ToLower(windows.UTF16ToString(p.ExeFile[:]))
+		switch name {
 		case "deepseek harness.exe", "dsh.exe", "dsh":
 			flags.dsh = true
 		case "chatgpt.exe", "codex.exe", "codex", "codex-code-mode-host.exe":
@@ -244,6 +305,10 @@ func detectRunningAgents() agentFlags {
 			flags.antigravity = true
 		case "claude.exe", "claude":
 			flags.claude = true
+		default:
+			if source := desktopProcess(name); source != "" {
+				flags.desktop[source] = true
+			}
 		}
 	}
 	return flags
@@ -473,6 +538,10 @@ func mergeStatus(override *harness, base harness) *harness {
 		override.ContextWindow = base.ContextWindow
 	}
 	// Explicit status files override only the windows they actually provide.
+	if override.ContextUsed == 0 && override.ContextWindow == 0 {
+		override.contextPercent = base.contextPercent
+	}
+	override.periodUsage = base.periodUsage
 	base.overlay(override.quotaWindows)
 	override.quotaWindows = base.quotaWindows
 	override.quotaGroup, override.otherGroup, override.otherQuota = base.quotaGroup, base.otherGroup, base.otherQuota
@@ -488,7 +557,8 @@ func (a *app) monitorHarness() {
 		a.stopHarness = nil
 	}
 	cfg := a.cfg
-	if !cfg.DshEnabled && !cfg.CodexEnabled && !cfg.AntigravityEnabled && !cfg.ClaudeEnabled {
+	desktops := enabledDesktops(&cfg)
+	if !cfg.DshEnabled && !cfg.CodexEnabled && !cfg.AntigravityEnabled && !cfg.ClaudeEnabled && len(desktops) == 0 {
 		a.dsh = nil
 		a.sources = nil
 		a.openSource = ""
@@ -543,6 +613,9 @@ func (a *app) monitorHarness() {
 			if now.Sub(scan) >= 2*time.Second {
 				scan = now
 				flags = detectRunningAgents()
+				for _, d := range desktops {
+					d.scan(userProfile, os.Getenv("APPDATA"), flags.desktop[d.id], now)
+				}
 				if cfg.DshEnabled && flags.dsh {
 					dshSession.attach(dshHome)
 				} else {
@@ -632,6 +705,15 @@ func (a *app) monitorHarness() {
 				}
 			}
 
+			for _, d := range desktops {
+				ov := statusFileAt([]string{filepath.Join(root, d.id+"-status.json")}, d.id, now)
+				if flags.desktop[d.id] {
+					sources = append(sources, mergeStatus(ov, d.snapshot(ctx, now)))
+				} else if ov != nil {
+					sources = append(sources, ov)
+				}
+			}
+
 			a.win.Update(func() {
 				if ctx.Err() != nil {
 					return
@@ -697,10 +779,17 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph floa
 			p.Fill(rect(px, cy-3.5, 7, 7), dot.Alpha(alpha), 3.5)
 			px += 11
 			primary, secondary := h.pillMetrics(mode)
+			if r.W <= 50 {
+				primary, secondary = "", ""
+			}
 			if primary != "" {
 				tc := white.Alpha(alpha)
 				if mode == agentModes[2] {
-					tc = quotaColor(h.mostUsed(), white).Alpha(alpha)
+					used := h.mostUsed()
+					if used == nil && h.periodUsage != nil {
+						used = &h.periodUsage.used
+					}
+					tc = quotaColor(used, white).Alpha(alpha)
 				}
 				p.Text(px, cy-8, primary, 11.5, tc)
 			}
@@ -754,6 +843,9 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph floa
 			// Row 2: Token usage + optional cost/balance
 			by := y + 29
 			metrics := fmt.Sprintf("输入 %s · 输出 %s · 缓存 %s", formatCompactTokens(h.InputTokens), formatCompactTokens(h.OutputTokens), formatCompactTokens(h.CacheReadTokens))
+			if h.desktop() && h.tokens() == 0 {
+				metrics = "Token 用量 --"
+			}
 			p.Text(x, by, metrics, 11.5, dim.Alpha(alpha))
 			if money := h.money(); money != "" {
 				mw := measure(p, money, 11)
@@ -767,6 +859,16 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph floa
 				ctxStr = "上下文 --"
 			}
 			p.Text(x, qy, ctxStr, 11, ui.Hex("#a8a8b2").Alpha(alpha))
+
+			if h.desktop() && !h.hasQuota() {
+				info := h.periodLabel()
+				color := dim
+				if h.periodUsage != nil {
+					color = quotaColor(&h.periodUsage.used, dim)
+				}
+				p.Text(r.X+r.W-16-measure(p, info, 11), qy, info, 11, color.Alpha(alpha))
+				return
+			}
 
 			drawQuota := func(label string, w quotaWindows, y float32) {
 				if label != "" {

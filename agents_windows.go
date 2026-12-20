@@ -15,6 +15,10 @@ const (
 	sourceCodex       = "codex"
 	sourceAntigravity = "antigravity"
 	sourceClaude      = "claude"
+	sourceGrok        = "cursor"
+	sourceWorkBuddy   = "workbuddy"
+	sourceTrae        = "trae"
+	sourceQoder       = "qoder"
 )
 
 type agentFlags struct {
@@ -22,6 +26,7 @@ type agentFlags struct {
 	codex       bool
 	antigravity bool
 	claude      bool
+	desktop     map[string]bool
 }
 
 func parseRFC3339Ms(s string) int64 {
@@ -48,6 +53,11 @@ func sourceOrder(source string) int {
 	case sourceClaude:
 		return 3
 	default:
+		for i, d := range desktopAgents {
+			if source == d.id {
+				return 4 + i
+			}
+		}
 		return 9
 	}
 }
@@ -161,6 +171,11 @@ func (j *jsonlTail) pump(onLine func(line []byte)) bool {
 		lastNL := bytes.LastIndexByte(buf, '\n')
 		if lastNL < 0 {
 			if rerr != nil {
+				break
+			}
+			// A writer can append a record across multiple polls. Keep an
+			// unfinished last line until the next read unless it exceeds our bound.
+			if int64(readN) < maxChunk {
 				break
 			}
 			// Line longer than chunk without newline; skip forward.
@@ -588,9 +603,9 @@ func (g *antigravityTail) snapshot(now time.Time) harness {
 	return snapshotHarness(g.state, g.tail.mtime, now)
 }
 
-// --- Claude Code ---
+// Claude Code, Qoder CN and WorkBuddy CN keep top-level JSONL sessions per project.
 
-func latestClaudeSession(projectsDir string) (string, time.Time) {
+func latestProjectSession(projectsDir string) (string, time.Time) {
 	projects, err := os.ReadDir(projectsDir)
 	if err != nil {
 		return "", time.Time{}
@@ -631,7 +646,7 @@ type claudeTail struct {
 }
 
 func (c *claudeTail) attach(projectsDir string) (time.Time, bool) {
-	latest, mtime := latestClaudeSession(projectsDir)
+	latest, mtime := latestProjectSession(projectsDir)
 	if latest == c.tail.path && c.state.Source != "" {
 		return mtime, latest != ""
 	}
