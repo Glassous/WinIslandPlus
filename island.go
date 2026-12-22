@@ -19,7 +19,7 @@ var (
 
 func rect(x, y, w, h float32) ui.Rect { return ui.Rect{X: x, Y: y, W: w, H: h} }
 func (a *app) action(slot int) {
-	if a.track.title == "" {
+	if a.track.title == "" && !a.track.playing {
 		return
 	}
 	select {
@@ -70,10 +70,11 @@ func (a *app) input(box ui.Element) {
 		}
 	}
 	onAgent := hitAgent != "" || hitStack
+	onCaption := over && a.captionRect.W > 0 && a.captionRect.Contains(px, py)
 	x := px - a.frame.X
 	y := py - a.frame.Y
 	pressed, clicked, right := box.Pressed(), box.Clicked(), box.RightClicked()
-	if inside || onAgent {
+	if inside || onAgent || onCaption {
 		a.lastAction = time.Now()
 	}
 	if a.expanded && inside {
@@ -109,8 +110,19 @@ func (a *app) input(box ui.Element) {
 	} else {
 		a.hoverHit = ""
 	}
+	// Hit-test interactive buttons inside the expanded caption card.
+	var hitCapKind string
+	if over && a.captionOpen {
+		for _, h := range a.captionHits {
+			if h.rect.Contains(px, py) {
+				hitCapKind = h.kind
+				break
+			}
+		}
+	}
+	a.captionHover = hitCapKind
 	// Block right-click inside any island; never open settings on right-click.
-	if right && (inside || onAgent) {
+	if right && (inside || onAgent || onCaption) {
 		return
 	}
 	if a.seeking || pressed && inside && a.expanded && y >= 86 && y < 115 && a.track.duration > 0 {
@@ -121,11 +133,19 @@ func (a *app) input(box ui.Element) {
 		a.seeking = pressed
 		return
 	}
-	if a.dragIsland(pressed, inside || onAgent || (over && a.fpsRect.W > 0 && a.fpsRect.Contains(px, py))) {
+	if a.dragIsland(pressed, inside || onAgent || onCaption || (over && a.fpsRect.W > 0 && a.fpsRect.Contains(px, py))) {
 		return
 	}
 	if clicked && hitAction != nil {
 		a.handleAgentAction(*hitAction)
+		return
+	}
+	if clicked && hitCapKind != "" {
+		a.handleCaptionAction(hitCapKind)
+		return
+	}
+	if clicked && onCaption {
+		a.setCaptionExpanded(!a.captionOpen)
 		return
 	}
 	if clicked && hitStack {
@@ -155,6 +175,9 @@ func (a *app) input(box ui.Element) {
 	}
 	// Swallow clicks in the control band and dispatch hit button.
 	if a.expanded && y >= 115 && y < 165 {
+		if a.track.title == "" && !a.track.playing {
+			return
+		}
 		switch hitCtrl(x, y) {
 		case 1:
 			a.prevClick = time.Now()
@@ -269,7 +292,7 @@ func (a *app) island(c *ui.Context) {
 
 	// Prompt idle auto-collapse even when paused or when no media events arrive.
 	hasPending := a.bridge != nil && a.openSource != "" && a.bridge.pendingFor(a.openSource) != nil
-	if a.cfg.IdleCollapse && (a.expanded || a.openSource != "") && !a.lastAction.IsZero() && !a.seeking && a.drag == nil && !hasPending {
+	if a.cfg.IdleCollapse && (a.expanded || a.openSource != "" || a.captionOpen) && !a.lastAction.IsZero() && !a.seeking && a.drag == nil && !hasPending {
 		if time.Since(a.lastAction).Seconds() > a.cfg.IdleSeconds {
 			a.setExpanded(false, "")
 		} else {
@@ -288,7 +311,10 @@ func (a *app) island(c *ui.Context) {
 		label = t.title
 	}
 	if t.title == "" {
-		label = "等待播放"
+		label = a.mediaLabel()
+		if label == "" {
+			label = "等待播放"
+		}
 	}
 	base := float32(cfg.PillWidth)
 	size := 14 * base / 68
@@ -315,7 +341,15 @@ func (a *app) island(c *ui.Context) {
 		agentWidths[i] = measureAgentPillWidthCfg(cfg, effectiveMode, s, a.agentIcon(s.Source) != nil, measureCtx)
 	}
 	fpsPillW, fpsLabel := fpsPill(cfg, a.fsInfo.Active, a.fpsSnap)
-	tgt := a.computeTargetsMultiFull(cfg, base, lyricPillW, a.expanded, a.openSource, sources, agentWidths, fpsPillW)
+	showCaption := a.shouldShowCaption(cfg)
+	forceCover := a.forceMediaCoverOnly(cfg)
+	var capPillW float32
+	if showCaption {
+		capText, _, _, _ := a.captionPillDisplay(cfg)
+		cw, _ := c.MeasureText(8192, ui.Span{Text: capText, Size: 12.5})
+		capPillW = max(captionPillMinW, min(float32(cfg.CaptionMaxWidth), cw+28))
+	}
+	tgt := a.computeTargetsMultiWithCaption(cfg, base, lyricPillW, a.expanded, a.openSource, sources, agentWidths, fpsPillW, showCaption, capPillW, a.captionOpen, forceCover)
 	a.stackActive = tgt.stacked
 	a.stackBounds = tgt.stackBounds
 	const morphDur = 260 * time.Millisecond
@@ -387,6 +421,12 @@ func (a *app) island(c *ui.Context) {
 			}
 		}
 	}
+	if showCaption && a.captionOpen {
+		_, _, _, wantCapPulse := a.captionPillDisplay(cfg)
+		if wantCapPulse {
+			anyAgentPulse = true
+		}
+	}
 	animGlow := a.expanded && glowActive && (playing || (playAnim > 0.01 && playAnim < 0.99))
 	if (playing && (a.expanded || cfg.Style == styles[0])) || fading || animGlow || anyAgentPulse ||
 		time.Since(a.prevClick) < 260*time.Millisecond || time.Since(a.nextClick) < 260*time.Millisecond {
@@ -400,9 +440,21 @@ func (a *app) island(c *ui.Context) {
 		fpsRect.Y = box.Animate("fy", tgt.fps.Y, morphDur)
 	}
 
+	var capRect ui.Rect
+	var capRad, capMorph float32
+	if showCaption {
+		cx := box.Animate("capx", tgt.caption.X, morphDur)
+		cy := box.Animate("capy", tgt.caption.Y, morphDur)
+		cw := box.Animate("capw", tgt.caption.W, morphDur)
+		ch := box.Animate("caph", tgt.caption.H, morphDur)
+		capRad = box.Animate("capr", tgt.captionRad, morphDur)
+		capMorph = box.Animate("capm", tgt.captionMorph, morphDur)
+		capRect = rect(cx, cy, cw, ch)
+	}
+
 	mediaRect := rect(mx, my, mw, mh)
 	rad := min(mediaRect.H/2, mr)
-	a.applyShapes(mediaRect, agentRects, fpsRect)
+	a.applyShapes(mediaRect, agentRects, fpsRect, capRect)
 
 	hasMsg := now.Before(a.expires)
 	lyric := v.Text
@@ -489,6 +541,11 @@ func (a *app) island(c *ui.Context) {
 			lw := measure(p, fpsLabel, 11.5)
 			p.Text(fpsRect.X+(fpsRect.W-lw)/2, fpsRect.Y+(fpsRect.H-15)/2, fpsLabel, 11.5, fc)
 		}
+		if showCaption && capRect.W > 8 && capRect.H > 8 {
+			a.captionHits = a.drawCaption(p, capRect, min(capRect.H/2, capRad), capMorph, cfg, now)
+		} else {
+			a.captionHits = nil
+		}
 		if mediaRect.W <= 1 || mediaRect.H <= 1 {
 			return
 		}
@@ -498,8 +555,8 @@ func (a *app) island(c *ui.Context) {
 		baseMix := max(pal.artMix*0.45*glowScale, eff*0.92)
 		surf := a.islandSurfaceColor(cfg)
 		p.Fill(mediaRect, surf.MixOklab(pal.cardBase.Alpha(float32(surf.A)/255), baseMix), rad)
-		if a.isTaskbarModeNow(cfg) && cfg.TaskbarBgMatch && mm < 0.35 {
-			p.Stroke(mediaRect, white.Alpha(0.11), rad, 1)
+		if (a.isTaskbarModeNow(cfg) && cfg.TaskbarBgMatch && mm < 0.35) || (showCaption && forceCover && mm < 0.35) {
+			p.Stroke(mediaRect, white.Alpha(0.18), rad, 1)
 		}
 		p.Clip(mediaRect, rad, func() {
 			if eff > 0.005 {
@@ -803,8 +860,10 @@ func nudgeOffset(at time.Time, dir float32) float32 {
 
 func (a *app) card(p *ui.Painter, x, y float32, pos int64, lyric string, v verse, clock, end int64, alpha, playAnim, seekAnim float32, pal songPalette, btnHover, btnScale [3]float32, skipLyrics bool) {
 	t := a.track
-	title, artist := t.title, t.artist
-	if title == "" {
+	title, artist := a.mediaLabel(), t.artist
+	if title != "" && t.title == "" {
+		artist = "播放器未提供标题"
+	} else if title == "" {
 		title = "WinIslandPlus"
 		artist = "点击托盘图标打开设置"
 	}
@@ -817,6 +876,11 @@ func (a *app) card(p *ui.Painter, x, y float32, pos int64, lyric string, v verse
 		line(p, rect(x+94, y+53, 234, 18), 12.5, lyric, v, clock, end, a.cfg.Highlight, pal, alpha)
 	}
 
+	if t.title == "" && !t.playing {
+		hint := "请在播放器中控制播放"
+		p.Text(x+(cardWidth-measure(p, hint, 12))/2, y+118, hint, 12, pal.subText.Alpha(alpha))
+		return
+	}
 	leftTime := stamp(pos)
 	rightTime := "−" + stamp(max(0, t.duration-pos))
 	p.Text(x+18, y+92.5, leftTime, 11, pal.subText.Alpha(0.90*alpha))

@@ -26,6 +26,9 @@ var quotaStyles = []string{"双环", "双线"}
 var fpsModes = []string{"常驻不显示", "仅全屏应用", "常驻显示"}
 var fpsFormats = []string{"数值 + FPS", "仅数值", "FPS + 帧时间"}
 var stackExpandModes = []string{"精简图标", "简化额度", "状态与用量", "自定义组合"}
+var captionEngines = []string{"原生 (Win11)", "本地模型", "API 接口"}
+var captionLocalBackends = []string{"CPU", "CUDA 12.4 (NVIDIA GPU)"}
+var captionTargetLangs = []string{"简体中文", "繁体中文", "English", "日本語", "한국어"}
 
 type pillSpec struct {
 	Icon       bool `json:"icon"`
@@ -144,6 +147,35 @@ type config struct {
 	TaskbarLeftOffset                                                            float64
 	TaskbarMaxWidth                                                              float64
 	TaskbarBgMatch                                                               bool
+	CaptionEnabled                                                               bool
+	CaptionEngine                                                                string
+	CaptionAutoLaunchWin                                                         bool
+	CaptionShowNativeOverlay                                                     bool
+	CaptionHideWithLyrics                                                        bool
+	CaptionHideWhenIdle                                                          bool
+	CaptionMaxWidth                                                              float64
+	CaptionSTTLanguage                                                           string
+	CaptionChineseScript                                                         string
+	CaptionSilenceMs                                                             float64
+	CaptionMaxChunkSec                                                           float64
+	CaptionLocalBackend                                                          string
+	CaptionLocalModelID                                                          string
+	CaptionLocalBinaryPath                                                       string
+	CaptionLocalModelPath                                                        string
+	CaptionLocalThreads                                                          float64
+	CaptionPerfV2                                                                bool
+	CaptionPerfV3                                                                bool
+	CaptionForceVideoApps                                                        string
+	CaptionForceMusicApps                                                        string
+	CaptionSTTBaseURL                                                            string
+	CaptionSTTAPIKey                                                             string
+	CaptionSTTModel                                                              string
+	CaptionTranslateEnabled                                                      bool
+	CaptionTranslateBaseURL                                                      string
+	CaptionTranslateAPIKey                                                       string
+	CaptionTranslateModel                                                        string
+	CaptionTargetLang                                                            string
+	CaptionCustomPrompt                                                          string
 	Offset                                                                       map[string]int
 }
 
@@ -158,65 +190,84 @@ func containsStr(slice []string, val string) bool {
 
 func defaultConfig() config {
 	return config{
-		DshEnabled:              true,
-		CodexEnabled:            true,
-		AntigravityEnabled:      true,
-		ClaudeEnabled:           true,
-		GrokBuildEnabled:        true,
-		WorkBuddyEnabled:        true,
-		CodeBuddyEnabled:        true,
-		TraeEnabled:             true,
-		QoderEnabled:            true,
-		OpenCodeEnabled:         true,
-		ZCodeEnabled:            true,
-		AutoExpandAlerts:        true,
-		AutoExpandOnDone:        false,
-		NotifyDismissSeconds:    25,
-		NotifyToast:             false,
-		NotifySound:             false,
-		PreferDeepLink:          false,
-		HookBridgeEnabled:       true,
-		ApprovalTimeoutSeconds:  60,
-		AgentMode:               agentModes[0],
-		PillSpec:                presetPillSpec(agentModes[0]),
-		PillSpecInit:            true,
-		IdleCompactIcon:         false,
-		QuotaStyle:              quotaStyles[0],
-		QuotaBarWidth:           56,
-		StackOverlap:            14,
-		StackMaxIcons:           5,
-		StackExpandMode:         agentModes[0],
-		KeepFullMediaPill:       false,
-		PillWidth:               68,
-		PillGap:                 8,
-		PillOpacity:             1.0,
-		AmbientGlow:             true,
-		GlowIntensity:           1.0,
-		TwoLineLyrics:           true,
-		AnchorX:                 0.5,
-		Placement:               placements[0],
-		Style:                   styles[0],
-		Persistent:              true,
-		PauseCollapse:           true,
-		IdleCollapse:            true,
-		Highlight:               true,
-		Online:                  true,
-		IdleSeconds:             8,
-		FPSMode:                 fpsModes[1], // 仅全屏应用
-		FPSFormat:               fpsFormats[0],
-		FPSWarnLow:              30,
-		FPSWarnMid:              60,
-		FPSIgnoreList:           "vlc.exe,potplayermini64.exe",
-		FPSIntervalMs:           500,
-		FullscreenCustomEnabled: false,
-		FullscreenAnchorX:       0.06,
-		FullscreenAnchorY:       0.03,
-		FullscreenClickThrough:  false,
-		FullscreenKeepOnTop:     true,
-		TaskbarLeftOffset:       156,
-		TaskbarMaxWidth:         520,
-		TaskbarBgMatch:          true,
-		Offset:                  map[string]int{},
+		DshEnabled:               true,
+		CodexEnabled:             true,
+		AntigravityEnabled:       true,
+		ClaudeEnabled:            true,
+		GrokBuildEnabled:         true,
+		WorkBuddyEnabled:         true,
+		CodeBuddyEnabled:         true,
+		TraeEnabled:              true,
+		QoderEnabled:             true,
+		OpenCodeEnabled:          true,
+		ZCodeEnabled:             true,
+		AutoExpandAlerts:         true,
+		AutoExpandOnDone:         false,
+		NotifyDismissSeconds:     25,
+		NotifyToast:              false,
+		NotifySound:              false,
+		PreferDeepLink:           false,
+		HookBridgeEnabled:        true,
+		ApprovalTimeoutSeconds:   60,
+		AgentMode:                agentModes[0],
+		PillSpec:                 presetPillSpec(agentModes[0]),
+		PillSpecInit:             true,
+		IdleCompactIcon:          false,
+		QuotaStyle:               quotaStyles[0],
+		QuotaBarWidth:            56,
+		StackOverlap:             14,
+		StackMaxIcons:            5,
+		StackExpandMode:          agentModes[0],
+		KeepFullMediaPill:        false,
+		PillWidth:                68,
+		PillGap:                  8,
+		PillOpacity:              1.0,
+		AmbientGlow:              true,
+		GlowIntensity:            1.0,
+		TwoLineLyrics:            true,
+		AnchorX:                  0.5,
+		Placement:                placements[0],
+		Style:                    styles[0],
+		Persistent:               true,
+		PauseCollapse:            true,
+		IdleCollapse:             true,
+		Highlight:                true,
+		Online:                   true,
+		IdleSeconds:              8,
+		FPSMode:                  fpsModes[1], // 仅全屏应用
+		FPSFormat:                fpsFormats[0],
+		FPSWarnLow:               30,
+		FPSWarnMid:               60,
+		FPSIgnoreList:            "vlc.exe,potplayermini64.exe",
+		FPSIntervalMs:            500,
+		FullscreenCustomEnabled:  false,
+		FullscreenAnchorX:        0.06,
+		FullscreenAnchorY:        0.03,
+		FullscreenClickThrough:   false,
+		FullscreenKeepOnTop:      true,
+		TaskbarLeftOffset:        156,
+		TaskbarMaxWidth:          520,
+		TaskbarBgMatch:           true,
+		CaptionEnabled:           false,
+		CaptionEngine:            captionEngines[0],
+		CaptionAutoLaunchWin:     true,
+		CaptionShowNativeOverlay: false,
+		CaptionHideWithLyrics:    true,
+		CaptionHideWhenIdle:      true,
+		CaptionMaxWidth:          360,
+		CaptionChineseScript:     captionSimplified,
+		CaptionSilenceMs:         defaultCaptionSilenceMs,
+		CaptionMaxChunkSec:       defaultCaptionChunkSec,
+		CaptionLocalBackend:      captionLocalBackends[0],
+		CaptionLocalModelID:      "small-q5_1",
+		CaptionLocalThreads:      defaultWhisperThreads(),
+		CaptionPerfV2:            true,
+		CaptionPerfV3:            true,
+		CaptionSTTBaseURL:        "https://api.openai.com/v1",
+		CaptionSTTModel:          "whisper-1",
+		CaptionTranslateEnabled:  false,
+		CaptionTargetLang:        captionTargetLangs[0],
+		Offset:                   map[string]int{},
 	}
 }
 
@@ -307,6 +358,60 @@ func normalizeConfig(cfg *config) {
 		cfg.TaskbarMaxWidth = 520
 	}
 	cfg.TaskbarMaxWidth = min(900, max(160, cfg.TaskbarMaxWidth))
+	if !containsStr(captionEngines, cfg.CaptionEngine) {
+		cfg.CaptionEngine = captionEngines[0]
+	}
+	cfg.CaptionSTTLanguage = captionLanguageCode(cfg.CaptionSTTLanguage)
+	if !containsStr(captionScripts, cfg.CaptionChineseScript) {
+		cfg.CaptionChineseScript = captionSimplified
+	}
+	if cfg.CaptionMaxWidth <= 0 {
+		cfg.CaptionMaxWidth = 360
+	}
+	cfg.CaptionMaxWidth = min(560, max(220, cfg.CaptionMaxWidth))
+	if cfg.CaptionSilenceMs <= 0 {
+		cfg.CaptionSilenceMs = defaultCaptionSilenceMs
+	}
+	cfg.CaptionSilenceMs = min(2000, max(250, cfg.CaptionSilenceMs))
+	if cfg.CaptionMaxChunkSec <= 0 {
+		cfg.CaptionMaxChunkSec = defaultCaptionChunkSec
+	}
+	cfg.CaptionMaxChunkSec = min(10, max(1.5, cfg.CaptionMaxChunkSec))
+	if !containsStr(captionLocalBackends, cfg.CaptionLocalBackend) {
+		cfg.CaptionLocalBackend = captionLocalBackends[0]
+	}
+	if !containsStr([]string{"base", "small-q5_1", "large-v3-turbo-q5_0"}, cfg.CaptionLocalModelID) {
+		cfg.CaptionLocalModelID = "small-q5_1"
+	}
+	if cfg.CaptionLocalThreads <= 0 {
+		cfg.CaptionLocalThreads = defaultWhisperThreads()
+	}
+	cfg.CaptionLocalThreads = min(16, max(1, cfg.CaptionLocalThreads))
+	// Upgrade only known pairs of defaults, once. Keep custom timing,
+	// thread counts and an explicit automatic language choice intact.
+	if !cfg.CaptionPerfV3 {
+		if (cfg.CaptionSilenceMs == 700 && cfg.CaptionMaxChunkSec == 6) ||
+			(cfg.CaptionSilenceMs == 480 && cfg.CaptionMaxChunkSec == 3) {
+			cfg.CaptionSilenceMs = defaultCaptionSilenceMs
+			cfg.CaptionMaxChunkSec = defaultCaptionChunkSec
+		}
+		cfg.CaptionPerfV3 = true
+	}
+	if !cfg.CaptionPerfV2 {
+		if cfg.CaptionLocalThreads == 4 {
+			cfg.CaptionLocalThreads = defaultWhisperThreads()
+		}
+		cfg.CaptionPerfV2 = true
+	}
+	if strings.TrimSpace(cfg.CaptionSTTBaseURL) == "" {
+		cfg.CaptionSTTBaseURL = "https://api.openai.com/v1"
+	}
+	if strings.TrimSpace(cfg.CaptionSTTModel) == "" {
+		cfg.CaptionSTTModel = "whisper-1"
+	}
+	if !containsStr(captionTargetLangs, cfg.CaptionTargetLang) {
+		cfg.CaptionTargetLang = captionTargetLangs[0]
+	}
 }
 
 func load() (config, error) {
@@ -318,6 +423,9 @@ func load() (config, error) {
 		return migrated, me
 	}
 	if e == nil {
+		// Unmarshal leaves missing keys untouched. Do not let the new
+		// default marker skip timing migration for existing installations.
+		cfg.CaptionPerfV3 = false
 		e = json.Unmarshal(b, &cfg)
 	}
 	normalizeConfig(&cfg)
@@ -427,6 +535,8 @@ type draft struct {
 	page           string
 	previewUnstack bool
 	fsBoxRect      ui.Rect
+	capTestBusy    bool
+	capTestResult  string
 }
 
 func (a *app) openSettings() {
@@ -502,10 +612,18 @@ func (a *app) save(d *draft) error {
 	onlineChanged := d.cfg.Online != a.cfg.Online
 	bridgeChanged := d.cfg.HookBridgeEnabled != a.cfg.HookBridgeEnabled
 	modeChanged := d.cfg.AgentMode != a.cfg.AgentMode
+	captionChanged := captionServiceChanged(a.cfg, d.cfg)
+	transTurnedOn := !a.cfg.CaptionTranslateEnabled && d.cfg.CaptionTranslateEnabled
 	a.cfg = d.cfg
 	a.loadErr = nil
 	if modeChanged {
 		a.stackOpen = false
+	}
+	if transTurnedOn {
+		a.captionShowTrans = true
+	}
+	if !a.cfg.CaptionEnabled {
+		a.setCaptionExpanded(false)
 	}
 	if bridgeChanged && a.bridge != nil {
 		if a.cfg.HookBridgeEnabled {
@@ -516,6 +634,12 @@ func (a *app) save(d *draft) error {
 	}
 	if harnessChanged {
 		a.monitorHarness()
+	}
+	needCaptionRestart := captionChanged || (a.cfg.CaptionEnabled && a.captions != nil && !a.captions.snapshot().Running)
+	if needCaptionRestart {
+		a.syncCaptionService()
+	} else if a.captions != nil {
+		a.captions.updateCaptionConfig(a.cfg)
 	}
 	a.syncFPSState()
 	a.place()
@@ -592,6 +716,8 @@ func pageTitle(page string) string {
 		return "交互与全屏行为"
 	case "lyrics":
 		return "歌词与媒体"
+	case "captions":
+		return "实时字幕"
 	case "stats":
 		return "今日统计与数据"
 	default:
@@ -663,6 +789,8 @@ func (a *app) preferences(c *ui.Context, d *draft) {
 					a.renderBehaviorPage(c, d, th)
 				case "lyrics":
 					a.renderLyricsPage(c, d, th, t)
+				case "captions":
+					a.renderCaptionsPage(c, d, th)
 				case "stats":
 					a.renderStatsPage(c, d, th)
 				default:

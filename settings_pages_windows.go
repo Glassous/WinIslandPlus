@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"strings"
@@ -116,6 +117,15 @@ func (a *app) renderSettingsHome(c *ui.Context, d *draft, th settingsTheme) {
 			}
 			return "仅本地"
 		}(), "lyrics")
+		divider()
+		captionSummary := "已关闭"
+		if d.cfg.CaptionEnabled {
+			captionSummary = d.cfg.CaptionEngine
+			if d.cfg.CaptionTranslateEnabled {
+				captionSummary += " · 翻译开"
+			}
+		}
+		navRow("CC", "实时字幕", "原生 / 本地模型 / API 接口与可选单层翻译", captionSummary, "captions")
 	})
 
 	stSection(c, th, "AI 与监控")
@@ -817,6 +827,392 @@ func (a *app) renderLyricsPage(c *ui.Context, d *draft, th settingsTheme, t trac
 		offset("本曲偏移", &d.song)
 		ui.Text(c, "正值提前，负值延后，点击数值归零。").FontSize(11).TextColor(th.textSecondary)
 	})
+}
+
+func (a *app) renderCaptionsPage(c *ui.Context, d *draft, th settingsTheme) {
+	before := d.cfg
+
+	stSection(c, th, "基础与媒体联动")
+	stCard(c, th, func() {
+		stToggle(c, th, "启用实时字幕", &d.cfg.CaptionEnabled)
+		stToggle(c, th, "未知来源有歌词时自动隐藏字幕", &d.cfg.CaptionHideWithLyrics)
+		stToggle(c, th, "播放中停说超过 8 秒自动隐藏（暂停时常驻上一句）", &d.cfg.CaptionHideWhenIdle)
+		stRow(c, th, "中文原文字形（不影响语种识别）", func() {
+			ui.Select(c, &d.cfg.CaptionChineseScript, captionScripts).Width(120)
+		})
+		stRow(c, th, "胶囊最大宽度", func() {
+			ui.Slider(c, &d.cfg.CaptionMaxWidth, 220, 560).Width(150)
+			ui.Text(c, fmt.Sprintf("%.0f px", d.cfg.CaptionMaxWidth)).FontSize(12).TextColor(th.textSecondary).Width(48)
+		})
+		curKind, curName := a.currentMediaKind(d.cfg)
+		stRow(c, th, "当前媒体识别", func() { ui.Badge(c, mediaKindLabel(curKind, curName)) })
+		stRow(c, th, "强制显示字幕（视频关键词）", func() {
+			ui.TextInput(c, &d.cfg.CaptionForceVideoApps).Width(220).Placeholder("逗号分隔，如: coursera,ted")
+		})
+		stRow(c, th, "强制隐藏字幕（音乐关键词）", func() {
+			ui.TextInput(c, &d.cfg.CaptionForceMusicApps).Width(220).Placeholder("逗号分隔，如: bandcamp,last.fm")
+		})
+		ui.Text(c, "已内置适配抖音、B站、YouTube、爱奇艺、优酷、腾讯视频等视频源（强制显示字幕并缩媒体为圆形），以及 QQ音乐、网易云、酷狗、汽水音乐、Spotify、Apple Music、YouTube Music 等音乐源（强制隐藏字幕）。").FontSize(11).TextColor(th.textSecondary)
+	})
+
+	stSection(c, th, "字幕识别引擎")
+	ui.Row(c).FillWidth().Gap(8).Children(func() {
+		descs := []string{"系统离线免配置", "单独下载 whisper", "OpenAI 兼容 STT"}
+		for i, eng := range captionEngines {
+			engVal := eng
+			sub := descs[i]
+			selected := d.cfg.CaptionEngine == engVal
+			bg := th.cardBg
+			border := th.cardStroke
+			fg := th.textPrimary
+			if selected {
+				bg = th.accentSoft
+				border = th.accent
+				fg = th.accent
+			}
+			b := ui.Column(c).Key("capeng-"+engVal).Grow(1).Background(bg).Border(1.5, border).Radius(10).Padding(10, 8).Gap(3).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+			b.Children(func() {
+				ui.Text(c, engVal).FontSize(12.5).Bold().TextColor(fg).PassThrough()
+				ui.Text(c, sub).FontSize(10).TextColor(th.textSecondary).PassThrough()
+			})
+			if b.Clicked() {
+				d.cfg.CaptionEngine = engVal
+				a.settings.Invalidate()
+			}
+		}
+	})
+
+	switch d.cfg.CaptionEngine {
+	case captionEngines[0]:
+		stSection(c, th, "原生引擎 (Win11 Live Captions)")
+		stCard(c, th, func() {
+			avail := "已检测到 LiveCaptions.exe"
+			if !liveCaptionsAvailable() {
+				avail = "未检测到系统组件"
+			}
+			stRow(c, th, "组件状态", func() { ui.Badge(c, avail) })
+			stRow(c, th, "运行状态", func() { ui.Badge(c, a.captionSnap.EngineStatus) })
+			stToggle(c, th, "未运行时自动启动 LiveCaptions", &d.cfg.CaptionAutoLaunchWin)
+			stToggle(c, th, "显示原生 Win11 浮层（首次配置/排查用）", &d.cfg.CaptionShowNativeOverlay)
+			stRow(c, th, "手动启动原生字幕窗", func() {
+				if ui.Button(c, "启动 LiveCaptions").Disabled(!liveCaptionsAvailable()).Clicked() {
+					if err := launchLiveCaptions(); err != nil {
+						d.warning = err.Error()
+					}
+				}
+			})
+			ui.Text(c, "默认完全隐藏原生 Win11 浮层（透明点击穿透并移出屏幕），字幕仅在胶囊岛内显示。首次使用若提示需要完成设置，可临时开启上方开关。").FontSize(11).TextColor(th.textSecondary)
+		})
+
+	case captionEngines[1]:
+		stSection(c, th, "本地模型 (whisper.cpp · 单独下载)")
+		var dl localDownloadState
+		var mgr *localAssetManager
+		if a.captions != nil {
+			mgr = a.captions.localAssets
+		}
+		if mgr != nil {
+			dl = mgr.getState()
+		}
+		onDLUpdate := func() {
+			if a.win != nil {
+				a.win.Update(func() {
+					if a.settings != nil {
+						a.settings.Invalidate()
+					}
+				})
+			}
+		}
+		onDLReady := func() {
+			if a.win != nil {
+				a.win.Update(func() {
+					if a.cfg.CaptionEnabled && a.cfg.CaptionEngine == captionEngines[1] {
+						a.syncCaptionService()
+					}
+				})
+			}
+		}
+		stCard(c, th, func() {
+			stRow(c, th, "运行状态", func() {
+				ui.Badge(c, a.captionSnap.EngineStatus)
+				if ui.Button(c, "重启服务").Disabled(!d.cfg.CaptionEnabled || dl.Active).Clicked() {
+					a.syncCaptionService()
+				}
+			})
+			if a.captionSnap.LastError != "" {
+				ui.Text(c, a.captionSnap.LastError).FontSize(11).TextColor(th.warnColor)
+			}
+			stRow(c, th, "计算后端", func() {
+				gpuHint := "未检测到 NVIDIA CUDA"
+				if hasNvidiaCUDA() {
+					gpuHint = "已检测到 NVIDIA CUDA"
+				}
+				ui.Badge(c, gpuHint)
+			})
+			ui.Row(c).FillWidth().Gap(8).Children(func() {
+				bDescs := []string{"通用轻量 · ~8.7 MB", "NVIDIA GPU 极速 · ~701 MB"}
+				for i, bk := range captionLocalBackends {
+					bkVal := bk
+					selected := d.cfg.CaptionLocalBackend == bkVal
+					bg := th.cardBg
+					border := th.cardStroke
+					fg := th.textPrimary
+					if selected {
+						bg = th.accentSoft
+						border = th.accent
+						fg = th.accent
+					}
+					item := ui.Column(c).Key("capbk-"+bkVal).Grow(1).Background(bg).Border(1.5, border).Radius(8).Padding(8, 8).Gap(2).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+					item.Children(func() {
+						ui.Text(c, bkVal).FontSize(12).Bold().TextColor(fg).PassThrough()
+						ui.Text(c, bDescs[i]).FontSize(10).TextColor(th.textSecondary).PassThrough()
+					})
+					if item.Clicked() {
+						d.cfg.CaptionLocalBackend = bkVal
+						a.settings.Invalidate()
+					}
+				}
+			})
+			rtReady := mgr != nil && mgr.runtimeReady(d.cfg)
+			rtBadge := "未下载"
+			if rtReady {
+				rtBadge = "已就绪"
+			}
+			rtTarget := "runtime-cpu"
+			if d.cfg.CaptionLocalBackend == captionLocalBackends[1] {
+				rtTarget = "runtime-cuda"
+			}
+			stRow(c, th, "推理运行时 (whisper-server.exe)", func() {
+				ui.Badge(c, rtBadge)
+				if dl.Active && dl.Target == rtTarget {
+					if ui.Button(c, "取消").MinWidth(56).Clicked() {
+						mgr.cancelDownload()
+					}
+				} else if mgr != nil && strings.TrimSpace(d.cfg.CaptionLocalBinaryPath) == "" {
+					lbl := "下载运行时"
+					if rtReady {
+						lbl = "更新"
+					}
+					if ui.Button(c, lbl).Disabled(dl.Active).Clicked() {
+						mgr.startDownloadRuntime(d.cfg.CaptionLocalBackend, onDLUpdate, onDLReady)
+					}
+				}
+			})
+			if dl.Active || dl.Error != "" {
+				statusLine := dl.Status
+				if dl.Total > 0 && dl.Active {
+					pct := float64(dl.Downloaded) / float64(dl.Total)
+					ui.Progress(c, pct).FillWidth()
+					statusLine = fmt.Sprintf("%s  %s / %s (%.0f%%)", dl.Status, fmtBytesMB(dl.Downloaded), fmtBytesMB(dl.Total), pct*100)
+				}
+				col := th.textSecondary
+				if dl.Error != "" {
+					statusLine = dl.Error
+					col = th.warnColor
+				}
+				ui.Text(c, statusLine).FontSize(11).TextColor(col)
+			}
+			stRow(c, th, "识别语言（固定语言可减少延迟）", func() {
+				ui.TextInput(c, &d.cfg.CaptionSTTLanguage).Width(90).Placeholder("auto")
+			})
+			ui.Row(c).FillWidth().Gap(6).Children(func() {
+				for _, lg := range captionLanguages {
+					item := lg
+					if ui.Button(c, item.label).Grow(1).Clicked() {
+						d.cfg.CaptionSTTLanguage = item.code
+						a.settings.Invalidate()
+					}
+				}
+			})
+			stRow(c, th, "推理线程数", func() {
+				ui.Slider(c, &d.cfg.CaptionLocalThreads, 1, 16).Width(140)
+				ui.Text(c, fmt.Sprintf("%.0f 线程", d.cfg.CaptionLocalThreads)).FontSize(12).TextColor(th.textSecondary).Width(56)
+			})
+			stRow(c, th, "模型存储目录", func() {
+				if ui.Button(c, "打开目录").Clicked() {
+					openAgentFolder(captionLocalRoot())
+				}
+			})
+		})
+
+		stCard(c, th, func() {
+			for i, m := range localWhisperModels {
+				spec := m
+				selected := d.cfg.CaptionLocalModelID == spec.ID
+				ready := mgr != nil && mgr.modelReady(spec.ID)
+				row := ui.Row(c).FillWidth().Padding(6, 8).Radius(8).AlignItems(ui.Center).Gap(8).Cursor(ui.CursorPointer)
+				if selected {
+					row.Background(th.accentSoft).Border(1, th.accent)
+				} else if row.Hovered() {
+					row.Background(th.cardHover)
+				}
+				row.Children(func() {
+					dotCol := th.cardStroke
+					if selected {
+						dotCol = th.accent
+					}
+					ui.Row(c).Size(9, 9).Radius(4.5).Background(dotCol)
+					ui.Column(c).Grow(1).Gap(1).Children(func() {
+						ui.Text(c, fmt.Sprintf("%s  (%s)", spec.Label, spec.SizeDesc)).FontSize(12.5).Bold().TextColor(th.textPrimary)
+						ui.Text(c, spec.Desc).FontSize(10.5).TextColor(th.textSecondary)
+					})
+					if ready {
+						ui.Badge(c, "已下载")
+						if mgr != nil && ui.Button(c, "删除").MinWidth(48).Disabled(dl.Active).Clicked() {
+							if err := mgr.deleteModel(spec.ID); err != nil {
+								d.warning = err.Error()
+							}
+							a.settings.Invalidate()
+						}
+					} else if dl.Active && dl.Target == spec.ID {
+						if mgr != nil && ui.Button(c, "取消").MinWidth(52).Clicked() {
+							mgr.cancelDownload()
+						}
+					} else if mgr != nil {
+						if ui.Button(c, "下载").MinWidth(52).Disabled(dl.Active).Clicked() {
+							mgr.startDownloadModel(spec.ID, onDLUpdate, onDLReady)
+						}
+					}
+				})
+				if row.Clicked() {
+					d.cfg.CaptionLocalModelID = spec.ID
+					a.settings.Invalidate()
+				}
+				if i < len(localWhisperModels)-1 {
+					ui.Row(c).FillWidth().Height(1).Background(th.cardStroke)
+				}
+			}
+		})
+
+		stCard(c, th, func() {
+			ui.Text(c, "高级：自定义路径（可选，留空使用上方托管目录）").FontSize(11).TextColor(th.textSecondary)
+			stRow(c, th, "运行时 exe", func() {
+				ui.TextInput(c, &d.cfg.CaptionLocalBinaryPath).Width(260).Placeholder("可选：Vulkan 版 whisper-server.exe")
+			})
+			stRow(c, th, "模型 .bin", func() {
+				ui.TextInput(c, &d.cfg.CaptionLocalModelPath).Width(260).Placeholder("可选：本地 GGML .bin 路径")
+			})
+		})
+
+	case captionEngines[2]:
+		stSection(c, th, "STT API 接口 (OpenAI 兼容)")
+		stCard(c, th, func() {
+			stRow(c, th, "运行状态", func() {
+				ui.Badge(c, a.captionSnap.EngineStatus)
+				if ui.Button(c, "重启服务").Disabled(!d.cfg.CaptionEnabled).Clicked() {
+					a.syncCaptionService()
+				}
+			})
+			if a.captionSnap.LastError != "" {
+				ui.Text(c, a.captionSnap.LastError).FontSize(11).TextColor(th.warnColor)
+			}
+			stRow(c, th, "Base URL", func() {
+				ui.TextInput(c, &d.cfg.CaptionSTTBaseURL).Width(260).Placeholder("https://api.openai.com/v1")
+			})
+			stRow(c, th, "API Key", func() {
+				ui.TextInput(c, &d.cfg.CaptionSTTAPIKey).Width(260).Password().Placeholder("本地服务可留空")
+			})
+			stRow(c, th, "模型名", func() {
+				ui.TextInput(c, &d.cfg.CaptionSTTModel).Width(260).Placeholder("whisper-1")
+			})
+			stRow(c, th, "语言代码（可选）", func() {
+				ui.TextInput(c, &d.cfg.CaptionSTTLanguage).Width(140).Placeholder("留空自动检测")
+			})
+			ui.Text(c, "采集系统播放音频（WASAPI 回环），经静音切分后上传至 <Base URL>/audio/transcriptions。").FontSize(11).TextColor(th.textSecondary)
+		})
+	}
+
+	if d.cfg.CaptionEngine != captionEngines[0] {
+		stSection(c, th, "音频分片参数 (VAD · 低延迟)")
+		stCard(c, th, func() {
+			stRow(c, th, "静音切分阈值", func() {
+				ui.Slider(c, &d.cfg.CaptionSilenceMs, 250, 2000).Width(140)
+				ui.Text(c, fmt.Sprintf("%.0f ms", d.cfg.CaptionSilenceMs)).FontSize(12).TextColor(th.textSecondary).Width(56)
+			})
+			stRow(c, th, "滚动切片上限", func() {
+				ui.Slider(c, &d.cfg.CaptionMaxChunkSec, 1.5, 10).Width(140)
+				ui.Text(c, fmt.Sprintf("%.1f 秒", d.cfg.CaptionMaxChunkSec)).FontSize(12).TextColor(th.textSecondary).Width(56)
+			})
+			hint := "首段最多 1.2 秒，仅提交完整分片"
+			if d.cfg.CaptionEngine == captionEngines[1] {
+				hint = "约 0.8 秒开始预览，每 0.6 秒刷新"
+			}
+			stRow(c, th, hint, func() {
+				if ui.Button(c, "恢复低延迟默认").Clicked() {
+					d.cfg.CaptionSilenceMs = defaultCaptionSilenceMs
+					d.cfg.CaptionMaxChunkSec = defaultCaptionChunkSec
+					d.cfg.CaptionLocalThreads = defaultWhisperThreads()
+					a.settings.Invalidate()
+				}
+			})
+		})
+	}
+
+	stSection(c, th, "可选翻译层 (OpenAI 兼容 API)")
+	stCard(c, th, func() {
+		stToggle(c, th, "启用翻译", &d.cfg.CaptionTranslateEnabled)
+		stRow(c, th, "目标语言", func() {
+			ui.Select(c, &d.cfg.CaptionTargetLang, captionTargetLangs).Width(150)
+		})
+		stRow(c, th, "Base URL", func() {
+			ui.TextInput(c, &d.cfg.CaptionTranslateBaseURL).Width(260).Placeholder("https://api.deepseek.com / http://127.0.0.1:11434/v1")
+		})
+		stRow(c, th, "API Key", func() {
+			ui.TextInput(c, &d.cfg.CaptionTranslateAPIKey).Width(260).Password().Placeholder("sk-...（Ollama 等本地服务可留空）")
+		})
+		stRow(c, th, "模型名", func() {
+			ui.TextInput(c, &d.cfg.CaptionTranslateModel).Width(260).Placeholder("deepseek-chat / gpt-4o-mini / qwen2.5")
+		})
+		stRow(c, th, "自定义提示词", func() {
+			ui.TextInput(c, &d.cfg.CaptionCustomPrompt).Width(260).Placeholder("可选：留空使用简洁字幕翻译提示")
+		})
+		stRow(c, th, "连接测试", func() {
+			btnLbl := "测试翻译"
+			if d.capTestBusy {
+				btnLbl = "测试中…"
+			}
+			if ui.Button(c, btnLbl).Disabled(d.capTestBusy).Clicked() {
+				d.capTestBusy = true
+				d.capTestResult = ""
+				cfgCopy := d.cfg
+				go func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+					defer cancel()
+					out, dur, err := testCaptionTranslate(ctx, cfgCopy)
+					if a.settings == nil || a.draft != d {
+						return
+					}
+					a.win.Update(func() {
+						d.capTestBusy = false
+						if err != nil {
+							d.capTestResult = "失败：" + sanitizeSummary(err.Error(), 160)
+						} else {
+							d.capTestResult = fmt.Sprintf("成功 (%dms)：%s", dur.Milliseconds(), out)
+						}
+						if a.settings != nil {
+							a.settings.Invalidate()
+						}
+					})
+				}()
+			}
+		})
+		if d.capTestResult != "" {
+			col := th.accent
+			if strings.HasPrefix(d.capTestResult, "失败") {
+				col = th.warnColor
+			}
+			ui.Text(c, d.capTestResult).FontSize(11).TextColor(col)
+		}
+		ui.Text(c, "启用后默认显示单层译文，可在展开大岛内随时切换「原文 / 译文」或开关翻译。同语言文本自动跳过以节省费用。").FontSize(11).TextColor(th.textSecondary)
+	})
+
+	if before.CaptionEnabled != d.cfg.CaptionEnabled ||
+		before.CaptionHideWithLyrics != d.cfg.CaptionHideWithLyrics ||
+		before.CaptionHideWhenIdle != d.cfg.CaptionHideWhenIdle ||
+		before.CaptionChineseScript != d.cfg.CaptionChineseScript ||
+		before.CaptionMaxWidth != d.cfg.CaptionMaxWidth {
+		a.notifyDraftChanged()
+	}
 }
 
 func (a *app) renderStatsPage(c *ui.Context, d *draft, th settingsTheme) {

@@ -189,6 +189,7 @@ type track struct {
 	weakSince                           time.Time
 	suspectZero                         bool
 	player, title, artist, album        string
+	browserTitle                        string
 	playing                             bool
 	rate                                float64
 	start, duration, raw, stamp, anchor int64
@@ -318,7 +319,7 @@ func (s *object) sample(prev track) track {
 	if t.artist == "" {
 		t.artist = props.text(8)
 	}
-	if t.title == "" || info == nil {
+	if info == nil || (t.title == "" && (!t.playing || t.player == "")) {
 		return track{}
 	}
 	if t.rate <= 0 || t.rate > 8 || math.IsNaN(t.rate) {
@@ -379,7 +380,11 @@ type mediaDisplay struct {
 }
 
 func (d *mediaDisplay) observe(t track, now time.Time) (track, bool) {
-	if t.title != "" {
+	// A playing session can provide controls but no media properties.
+	if t.title != "" || t.playing && t.player != "" {
+		if t.title == "" && t.player == d.last.player && d.last.title != "" && now.Sub(d.seen) < 2500*time.Millisecond {
+			return d.last, false
+		}
 		d.last, d.seen = t, now
 		return t, true
 	}
@@ -402,6 +407,7 @@ func mediaLoop(actions <-chan command, send func(track, string)) {
 	var m, s *object
 	var last track
 	var display mediaDisplay
+	var browserTitles browserTitleResolver
 	for {
 		if m == nil {
 			m = manager()
@@ -413,11 +419,13 @@ func mediaLoop(actions <-chan command, send func(track, string)) {
 			last = t
 		}
 		status := ""
-		if t.title == "" {
+		if !live && t.title == "" {
 			m.release()
 			m = nil
 			status = "等待播放器提供媒体信息"
 		}
+		// Enumerate matching windows off the UI thread, never during paint.
+		t.browserTitle = browserTitles.resolve(t)
 		send(t, status)
 		interval := 450 * time.Millisecond
 		if !t.playing {

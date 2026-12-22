@@ -218,6 +218,7 @@ func (em *envMonitor) start() {
 		defer recheck.Stop()
 		var lastHook, lastFPS, lastTaskbar time.Time
 		var snap fpsSnapshot
+		var video string
 		em.wake()
 		for {
 			select {
@@ -244,6 +245,7 @@ func (em *envMonitor) start() {
 			var cfg config
 			mygo.RunOnMain(func() { cfg = a.layout() })
 			now := time.Now()
+			video = foregroundVideoName(cfg, video)
 			obs, transient := detectFullscreenChecked(cfg.FPSIgnoreList)
 			fs, moved := em.debounceFS(obs, transient)
 			if cfg.FullscreenKeepOnTop && !fs.Exclusive {
@@ -271,10 +273,12 @@ func (em *envMonitor) start() {
 					return
 				}
 				cur := a.layout()
+				videoChanged := a.foregroundVideo != video
+				a.foregroundVideo = video
 				a.fsInfo = fs
 				a.updateTaskbarHook()
-				if moved {
-					if cur.FullscreenCustomEnabled {
+				if moved || videoChanged {
+					if moved && cur.FullscreenCustomEnabled {
 						a.place()
 					}
 					a.visibility()
@@ -290,10 +294,10 @@ func (em *envMonitor) start() {
 				}
 				prev := a.fpsSnap
 				a.fpsSnap = next
-				if moved || prev.Active != next.Active || prev.Value != next.Value || prev.Source != next.Source ||
+				if moved || videoChanged || prev.Active != next.Active || prev.Value != next.Value || prev.Source != next.Source ||
 					(cur.FPSFormat == fpsFormats[2] && formatFPSLabel(prev, cur.FPSFormat) != formatFPSLabel(next, cur.FPSFormat)) {
 					a.win.Invalidate()
-					if a.settings != nil && a.draft != nil && a.draft.page == "fps" {
+					if a.settings != nil && a.draft != nil && (a.draft.page == "fps" || videoChanged && a.draft.page == "captions") {
 						a.settings.Invalidate()
 					}
 				}

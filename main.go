@@ -10,6 +10,7 @@ import (
 	"log"
 	"math"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -34,6 +35,16 @@ type app struct {
 	agentHits         []agentActionHit
 	fpsRect           ui.Rect
 	fpsRegion         mygo.Rectangle
+	captions          *captionManager
+	foregroundVideo   string
+	captionSnap       captionSnapshot
+	captionRect       ui.Rect
+	captionRegion     mygo.Rectangle
+	captionHits       []captionActionHit
+	captionHover      string
+	captionOpen       bool
+	captionShowTrans  bool
+	captionSaveError  string
 	taskbar           taskbarSlot
 	pendingTaskbar    taskbarSlot
 	stackOpen         bool
@@ -138,11 +149,12 @@ func (a *app) setExpanded(mediaOpen bool, openSource string) {
 		openSource = ""
 	}
 	prevSource := a.openSource
-	wasOpen := a.expanded || prevSource != ""
+	wasOpen := a.expanded || prevSource != "" || a.captionOpen
 	nowOpen := mediaOpen || openSource != ""
 	a.expanded = mediaOpen
 	a.openSource = openSource
 	a.dshOpen = openSource != ""
+	a.captionOpen = false
 	if !nowOpen {
 		a.stackOpen = false
 	}
@@ -153,6 +165,7 @@ func (a *app) setExpanded(mediaOpen bool, openSource string) {
 		a.hoverBtn = 0
 		a.pressBtn = 0
 		a.hoverHit = ""
+		a.captionHover = ""
 		a.sessionsMenuOpen = ""
 		a.stopOutsideWatch()
 	} else if nowOpen {
@@ -160,6 +173,34 @@ func (a *app) setExpanded(mediaOpen bool, openSource string) {
 		if openSource == "" || openSource != prevSource {
 			a.sessionsMenuOpen = ""
 		}
+	}
+	if a.win != nil {
+		a.win.Invalidate()
+	}
+}
+
+func (a *app) setCaptionExpanded(open bool) {
+	if open && !a.shouldShowCaption(a.layout()) {
+		open = false
+	}
+	wasOpen := a.expanded || a.openSource != "" || a.captionOpen
+	if open {
+		a.expanded = false
+		a.openSource = ""
+		a.dshOpen = false
+		a.stackOpen = false
+		a.sessionsMenuOpen = ""
+	}
+	a.captionOpen = open
+	nowOpen := a.expanded || a.openSource != "" || a.captionOpen
+	if nowOpen && !wasOpen {
+		a.lastAction = time.Now()
+		a.startOutsideWatch()
+	} else if !nowOpen && wasOpen {
+		a.captionHover = ""
+		a.stopOutsideWatch()
+	} else if nowOpen {
+		a.lastAction = time.Now()
 	}
 	if a.win != nil {
 		a.win.Invalidate()
@@ -186,11 +227,11 @@ func (a *app) startOutsideWatch() {
 					continue
 				}
 				a.win.Update(func() {
-					if ctx.Err() != nil || (!a.expanded && a.openSource == "" && !a.stackOpen) || a.seeking || a.drag != nil {
+					if ctx.Err() != nil || (!a.expanded && a.openSource == "" && !a.stackOpen && !a.captionOpen) || a.seeking || a.drag != nil {
 						return
 					}
-					rects := make([]mygo.Rectangle, 0, 2+len(a.agentRegions))
-					rects = append(rects, a.region, a.fpsRegion)
+					rects := make([]mygo.Rectangle, 0, 3+len(a.agentRegions))
+					rects = append(rects, a.region, a.fpsRegion, a.captionRegion)
 					rects = append(rects, a.agentRegions...)
 					if cursorOutsideRects(a.win.NativeHandle(), rects) {
 						a.setExpanded(false, "")
@@ -208,7 +249,33 @@ func (a *app) stopOutsideWatch() {
 	}
 }
 
-func (a *app) showMedia() bool { return a.track.title != "" || a.cfg.Persistent || a.draft != nil }
+// The foreground hint is display-only. Never manufacture a controllable
+// SMTC session from a window title or a system audio transcript.
+func (a *app) showMedia() bool {
+	cfg := a.layout()
+	return a.track.title != "" || a.track.playing || cfg.Persistent || a.draft != nil ||
+		cfg.CaptionEnabled && (a.foregroundVideo != "" || a.shouldShowCaption(cfg))
+}
+
+func (a *app) mediaLabel() string {
+	if a.track.title != "" {
+		return a.track.title
+	}
+	if a.layout().CaptionEnabled && a.foregroundVideo != "" {
+		return a.foregroundVideo
+	}
+	if a.track.playing {
+		if _, name := a.currentMediaKind(a.layout()); name != "" {
+			return name
+		}
+		return "正在播放"
+	}
+	if a.shouldShowCaption(a.layout()) {
+		return "系统音频"
+	}
+	return ""
+}
+
 func (a *app) layout() config {
 	if a.draft != nil {
 		return a.draft.cfg
@@ -216,6 +283,12 @@ func (a *app) layout() config {
 	return a.cfg
 }
 func (a *app) visibility() {
+	if a.captionOpen && !a.shouldShowCaption(a.layout()) {
+		a.setCaptionExpanded(false)
+	}
+	if a.expanded && !a.showMedia() {
+		a.setExpanded(false, "")
+	}
 	hidden := !a.showMedia() && len(a.sources) == 0 && a.dsh == nil && !shouldShowFPS(a.layout(), a.fsInfo.Active)
 	if hidden == a.hidden {
 		return
@@ -370,6 +443,11 @@ func (a *app) lookup(refresh bool) {
 	if t.title == "" {
 		return
 	}
+	if kind, _ := classifyMediaSource(t, t.browserTitle, a.cfg); kind == mediaKindVideo {
+		// Video platforms (Douyin, Bilibili, YouTube, etc.) shouldn't trigger bogus lyrics lookups.
+		a.lyrics.Source = ""
+		return
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	a.cancel = cancel
 	a.lyrics.Source = "正在匹配歌词…"
@@ -398,9 +476,6 @@ func (a *app) receive(t track, status string) {
 			a.setExpanded(false, "")
 		}
 		a.track = t
-		if a.expanded && !a.showMedia() {
-			a.setExpanded(false, "")
-		}
 		hasMediaChanged := (t.title == "") != (old.title == "")
 		if changed || old.art != t.art || hasMediaChanged {
 			a.cover = a.logo
@@ -409,8 +484,13 @@ func (a *app) receive(t track, status string) {
 			}
 			a.updatePalette(t)
 		}
-		a.visibility()
-		if needsLyricsLookup(old, t) {
+		// Title and artist often arrive after the first words. Missing
+		// metadata is not a track change, and key() always contains separators.
+		if a.captions != nil && captionTrackChanged(old, t) {
+			a.captions.clearLive()
+			a.captionSnap = a.captions.snapshot()
+		}
+		if needsLyricsLookup(old, t) || (t.title == "" && old.title != "") || old.browserTitle != t.browserTitle {
 			a.seeking = false
 			a.message = ""
 			a.lookup(false)
@@ -420,18 +500,49 @@ func (a *app) receive(t track, status string) {
 		} else if !a.retryAt.IsZero() && time.Now().After(a.retryAt) && len(a.lyrics.Lines) == 0 && t.title != "" {
 			a.lookup(false)
 		}
+		a.visibility()
 		if status != "" {
 			a.message = status
 			a.expires = time.Now().Add(2 * time.Second)
 		}
 	})
 }
+func (a *app) syncCaptionService() {
+	if a.captions == nil {
+		return
+	}
+	a.captions.start(a.cfg)
+}
+
+func (a *app) openSettingsPage(page string) {
+	a.openSettings()
+	if a.draft != nil && page != "" {
+		a.draft.page = page
+		if a.settings != nil {
+			a.settings.Invalidate()
+		}
+	}
+}
+
 func (a *app) tray() error {
 	item := func(label string, fn func()) *mygo.MenuItem {
 		return &mygo.MenuItem{Label: label, Click: func(_ *mygo.MenuItem, _ *mygo.Window) { fn() }}
 	}
 	tray, e := mygo.NewTray(mygo.TrayOptions{ID: appName, Icon: icon, ToolTip: "WinIslandPlus · MyGo", Menu: mygo.NewMenu([]*mygo.MenuItem{
 		item("打开设置", a.openSettings),
+		item("实时字幕：开/关", func() {
+			a.cfg.CaptionEnabled = !a.cfg.CaptionEnabled
+			if a.draft != nil {
+				a.draft.cfg.CaptionEnabled = a.cfg.CaptionEnabled
+			}
+			if !a.cfg.CaptionEnabled {
+				a.setCaptionExpanded(false)
+			}
+			_ = atomicSave(filepath.Join(root, "settings-mygo.json"), a.cfg)
+			a.syncCaptionService()
+			a.visibility()
+			a.win.Invalidate()
+		}),
 		item("刷新歌词", func() { a.lookup(true) }),
 		item("刷新 AI 额度", func() {
 			for _, src := range []string{sourceCodex, sourceAntigravity, sourceClaude, sourceGrok} {
@@ -439,6 +550,9 @@ func (a *app) tray() error {
 			}
 		}),
 		item("退出 WinIslandPlus", func() {
+			if a.captions != nil {
+				a.captions.stop()
+			}
 			if a.bridge != nil {
 				a.bridge.stop()
 			}
@@ -535,6 +649,9 @@ func main() {
 		}
 	}
 	a.cfg, a.loadErr = load()
+	a.captionShowTrans = a.cfg.CaptionTranslateEnabled
+	a.captions = newCaptionManager(a)
+	defer a.captions.stop()
 	logo, _, _ := image.Decode(bytes.NewReader(icon))
 	a.logo = ui.NewBitmap(logo)
 	a.cover = a.logo
@@ -593,6 +710,7 @@ func main() {
 		}
 		a.monitorHarness()
 		a.startEnvMonitor()
+		a.syncCaptionService()
 		if *prefs {
 			a.openSettings()
 		}

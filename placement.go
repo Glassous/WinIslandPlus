@@ -82,6 +82,10 @@ type islandTargets struct {
 	agentRads     []float32
 	agentMorphs   []float32
 	fps           ui.Rect
+	caption       ui.Rect
+	captionRad    float32
+	captionMorph  float32
+	captionShow   bool
 	stacked       bool
 	stackOrder    []int // back-to-front draw order
 	stackOverflow int
@@ -187,6 +191,22 @@ func (a *app) computeTargetsMultiSized(cfg config, base, lyricPillW float32, exp
 }
 
 func (a *app) computeTargetsMultiFull(cfg config, base, lyricPillW float32, expanded bool, openSource string, sources []*harness, agentWidths []float32, fpsPillW float32) islandTargets {
+	return a.computeTargetsMultiWithCaption(cfg, base, lyricPillW, expanded, openSource, sources, agentWidths, fpsPillW, false, 0, false, false)
+}
+
+func (a *app) computeTargetsMultiWithCaption(
+	cfg config,
+	base, lyricPillW float32,
+	expanded bool,
+	openSource string,
+	sources []*harness,
+	agentWidths []float32,
+	fpsPillW float32,
+	showCaption bool,
+	captionPillW float32,
+	captionOpen bool,
+	forceCoverOnly bool,
+) islandTargets {
 	pillH := base / 2
 	pillR := pillH / 2
 	gap := float32(cfg.PillGap)
@@ -197,7 +217,17 @@ func (a *app) computeTargetsMultiFull(cfg config, base, lyricPillW float32, expa
 	taskbarMode := a.isTaskbarModeNow(cfg)
 	hasMedia := a.showMedia()
 	nAgents := len(sources)
-	anyOpen := (expanded && hasMedia) || openSource != ""
+	if !showCaption {
+		captionOpen = false
+		captionPillW = 0
+	} else {
+		maxCW := float32(cfg.CaptionMaxWidth)
+		if maxCW < captionPillMinW {
+			maxCW = 360
+		}
+		captionPillW = clamp32(captionPillW, captionPillMinW, maxCW)
+	}
+	anyOpen := (expanded && hasMedia) || openSource != "" || captionOpen
 
 	edgePad := edgeMargin
 	maxRowW := float32(width) - 2*edgeMargin
@@ -257,7 +287,8 @@ func (a *app) computeTargetsMultiFull(cfg config, base, lyricPillW float32, expa
 	}
 
 	// Keep full media pill when user opts in (KeepFullMediaPill) or in simple quota mode.
-	mediaAsCircle := hasMedia && nAgents > 0 && !cfg.KeepFullMediaPill && cfg.AgentMode != agentModes[3]
+	// When live captions are visible and the track has no lyrics, force cover-only circle mode.
+	mediaAsCircle := hasMedia && ((showCaption && forceCoverOnly) || (nAgents > 0 && !cfg.KeepFullMediaPill && cfg.AgentMode != agentModes[3]))
 	rowMediaW := mediaPillW
 	if mediaAsCircle {
 		rowMediaW = pillH
@@ -312,6 +343,12 @@ func (a *app) computeTargetsMultiFull(cfg config, base, lyricPillW float32, expa
 		}
 		pillRowW += fpsPillW
 	}
+	if showCaption && !captionOpen {
+		if pillRowW > 0 {
+			pillRowW += gap
+		}
+		pillRowW += captionPillW
+	}
 
 	// Lyrics already scroll inside their clip. Give them the remaining width
 	// before reducing any agent, so each new line keeps the same AI layout.
@@ -329,6 +366,9 @@ func (a *app) computeTargetsMultiFull(cfg config, base, lyricPillW float32, expa
 		gaps++
 	}
 	if fpsPillW > 0 {
+		gaps++
+	}
+	if showCaption && !captionOpen {
 		gaps++
 	}
 	if pillRowW > maxRowW && gaps > 0 {
@@ -379,10 +419,17 @@ func (a *app) computeTargetsMultiFull(cfg config, base, lyricPillW float32, expa
 		stackOverlap = (stackW - pillH) / float32(stackVis-1)
 		pillRowW -= cut
 	}
+	if showCaption && !captionOpen && pillRowW > maxRowW {
+		cut := min(pillRowW-maxRowW, max(0, captionPillW-captionPillMinW))
+		captionPillW -= cut
+		pillRowW -= cut
+	}
 
 	refW := pillRowW
 	if openIdx >= 0 {
 		refW = max(refW, agentCardWidth)
+	} else if captionOpen {
+		refW = max(refW, captionCardWidth)
 	} else if anyOpen {
 		refW = max(refW, cardWidth)
 	}
@@ -395,6 +442,7 @@ func (a *app) computeTargetsMultiFull(cfg config, base, lyricPillW float32, expa
 		agents:        make([]ui.Rect, nAgents),
 		agentRads:     make([]float32, nAgents),
 		agentMorphs:   make([]float32, nAgents),
+		captionShow:   showCaption,
 		stacked:       stacked,
 		stackOrder:    order,
 		stackOverflow: stackOverflow,
@@ -460,6 +508,14 @@ func (a *app) computeTargetsMultiFull(cfg config, base, lyricPillW float32, expa
 		out.mediaRad = pillR
 		out.mediaMorph = 0
 		out.mediaCircle = mediaAsCircle || rowMediaW == pillH
+		curX += rowMediaW + gap
+	}
+
+	if showCaption && !captionOpen {
+		wrap(captionPillW)
+		out.caption = rect(curX, rowY, captionPillW, pillH)
+		out.captionRad = pillR
+		out.captionMorph = 0
 	}
 
 	// Place expanded media card.
@@ -471,6 +527,26 @@ func (a *app) computeTargetsMultiFull(cfg config, base, lyricPillW float32, expa
 		out.media = rect(mx, cardY, cardWidth, cardHeight)
 		out.mediaRad = 28
 		out.mediaMorph = 1
+	}
+
+	// Place expanded live captions control card.
+	if showCaption && captionOpen {
+		cw := captionCardWidth
+		ch := captionCardHeight
+		cx := clampX(center-cw/2, cw)
+		if taskbarMode {
+			cx = 6
+		}
+		cy := cardY
+		if bottom {
+			ch = min(ch, rowY-rowGap-4)
+			cy = rowY - rowGap - ch
+		} else {
+			ch = min(ch, height-cy-4)
+		}
+		out.caption = rect(cx, cy, cw, ch)
+		out.captionRad = 22
+		out.captionMorph = 1
 	}
 
 	// Place expanded agent card.
@@ -541,20 +617,21 @@ func appendPillInput(out []mygo.Rectangle, r mygo.Rectangle) []mygo.Rectangle {
 
 // Update hit testing without changing the visible HWND region. SetWindowRgn
 // also clips the composited frame, which can lag a moving pill by one frame.
-func (a *app) applyShapes(mediaRect ui.Rect, agentRects []ui.Rect, fpsRect ui.Rect) {
-	a.frame, a.agentRects, a.fpsRect = mediaRect, agentRects, fpsRect
-	hit, fps := boxRegion(mediaRect), boxRegion(fpsRect)
+func (a *app) applyShapes(mediaRect ui.Rect, agentRects []ui.Rect, fpsRect, captionRect ui.Rect) {
+	a.frame, a.agentRects, a.fpsRect, a.captionRect = mediaRect, agentRects, fpsRect, captionRect
+	hit, fps, capReg := boxRegion(mediaRect), boxRegion(fpsRect), boxRegion(captionRect)
 	regs := make([]mygo.Rectangle, len(agentRects))
 	for i, r := range agentRects {
 		regs[i] = boxRegion(r)
 	}
-	if a.win == nil || (a.region == hit && a.fpsRegion == fps && slices.Equal(regs, a.agentRegions)) {
+	if a.win == nil || (a.region == hit && a.fpsRegion == fps && a.captionRegion == capReg && slices.Equal(regs, a.agentRegions)) {
 		return
 	}
-	a.region, a.fpsRegion, a.agentRegions = hit, fps, regs
-	input := make([]mygo.Rectangle, 0, 24*(2+len(regs)))
+	a.region, a.fpsRegion, a.captionRegion, a.agentRegions = hit, fps, capReg, regs
+	input := make([]mygo.Rectangle, 0, 24*(3+len(regs)))
 	input = appendPillInput(input, hit)
 	input = appendPillInput(input, fps)
+	input = appendPillInput(input, capReg)
 	for _, r := range regs {
 		input = appendPillInput(input, r)
 	}
