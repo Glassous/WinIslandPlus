@@ -239,15 +239,25 @@ func strokeArc(p *ui.Painter, cx, cy, r, startDeg, sweepDeg, width float32, c ui
 }
 
 const (
-	quotaBarMinW   float32 = 40
-	quotaBarMaxW   float32 = 92
-	quotaBarDefW   float32 = 56
-	quotaBarTrackH float32 = 3.5
-	quotaBarGap    float32 = 4
+	compactBarWidth float32 = 20
+	quotaBarMinW    float32 = 40
+	quotaBarMaxW    float32 = 92
+	quotaBarDefW    float32 = 56
+	quotaBarTrackH  float32 = 3.5
+	quotaBarGap     float32 = 4
 )
 
+// Keep the quota slot while a supported source is warming up or resetting.
+func (h harness) quotaSlot() bool {
+	switch h.Source {
+	case sourceCodex, sourceClaude, sourceAntigravity, sourceGrok:
+		return true
+	}
+	return h.hasQuotaRing()
+}
+
 func quotaWidgetWidth(cfg config, h *harness) float32 {
-	if h == nil || !h.hasQuotaRing() {
+	if h == nil || !h.quotaSlot() {
 		return 0
 	}
 	if cfg.QuotaStyle == quotaStyles[1] {
@@ -300,14 +310,17 @@ func drawQuotaBars(p *ui.Painter, x, cy, barW float32, h *harness, alpha float32
 	drawBar(cy-singleH/2, singleH, used)
 }
 
-func drawQuotaGraphic(p *ui.Painter, rightX, cy float32, cfg config, h *harness, alpha float32) float32 {
-	if h == nil || !h.hasQuotaRing() {
+func drawQuotaGraphic(p *ui.Painter, rightX, cy, w float32, cfg config, h *harness, alpha float32) float32 {
+	if h == nil || !h.quotaSlot() {
 		return 0
 	}
+	if !h.hasQuotaRing() {
+		p.Text(rightX-(w+measure(p, "--", 11))/2, cy-7, "--", 11, dim.Alpha(alpha))
+		return w
+	}
 	if cfg.QuotaStyle == quotaStyles[1] {
-		bw := quotaWidgetWidth(cfg, h)
-		drawQuotaBars(p, rightX-bw, cy, bw, h, alpha)
-		return bw
+		drawQuotaBars(p, rightX-w, cy, w, h, alpha)
+		return w
 	}
 	drawQuotaRing(p, rightX-pillRingSize/2, cy, pillRingRadius, h, alpha)
 	return pillRingSize
@@ -566,7 +579,7 @@ func measureAgentPillWidthCfg(cfg config, mode string, h *harness, hasIcon bool,
 	primary, secondary := h.specMetrics(spec)
 	showIcon := hasIcon && spec.Icon
 	showDot := spec.Dot
-	showGraph := spec.QuotaGraph && h.hasQuotaRing()
+	showGraph := spec.QuotaGraph && h.quotaSlot()
 	gw := float32(0)
 	if showGraph {
 		gw = quotaWidgetWidth(cfg, h)
@@ -597,14 +610,31 @@ func measureAgentPillWidthCfg(cfg config, mode string, h *harness, hasIcon bool,
 				w += pillIconGap
 			}
 		}
-		w += measureFn(primary, 11.5)
+		// Size numeric fields for typical full-length values. Keep the actual
+		// status label so intentional stage changes still animate.
+		pw := measureFn(primary, 11.5)
+		if spec.Context || spec.QuotaText {
+			reserved := primary
+			if spec.Context {
+				reserved = strings.Replace(reserved, h.contextShort(), "999k/999k", 1)
+			}
+			if spec.QuotaText && !h.desktop() {
+				reserved = strings.Replace(reserved, h.quotaShort(), "剩余 5h 100% · 周 100%", 1)
+			}
+			pw = max(pw, measureFn(reserved, 11.5))
+		}
+		w += pw
 		hasPrev = true
 	}
 	if secondary != "" {
 		if hasPrev {
 			w += pillSecGap
 		}
-		w += measureFn(secondary, 10.5)
+		sw := measureFn(secondary, 10.5)
+		if spec.Tokens && (!h.desktop() || h.tokens() > 0) {
+			sw = max(sw, measureFn(strings.Replace(secondary, formatCompactTokens(h.tokens()), "99.9m", 1), 10.5))
+		}
+		w += sw
 		hasPrev = true
 	}
 	if showGraph {
@@ -646,7 +676,7 @@ func agentPillWidthCfg(cfg config, mode string, h *harness) float32 {
 		}
 		return 176
 	case agentModes[3]: // 简化额度
-		if h != nil && h.hasQuotaRing() {
+		if h != nil && h.quotaSlot() {
 			return pillPadX*2 + pillIconSize + pillRingGap + gw
 		}
 		return 48
@@ -755,10 +785,15 @@ func (h harness) money() string {
 	return strings.Join(items, "    ")
 }
 func detectRunningAgents() agentFlags {
+	flags, _ := scanRunningAgents()
+	return flags
+}
+
+func scanRunningAgents() (agentFlags, bool) {
 	flags := agentFlags{desktop: make(map[string]bool)}
 	snap, e := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if e != nil {
-		return flags
+		return flags, false
 	}
 	defer windows.CloseHandle(snap)
 	var p windows.ProcessEntry32
@@ -780,8 +815,21 @@ func detectRunningAgents() agentFlags {
 			}
 		}
 	}
-	return flags
+	return flags, e == windows.ERROR_NO_MORE_FILES
 }
+
+// A missing process must be absent from two complete scans before we discard
+// its transcript and quota poller. Starting a new agent is immediate.
+func (f agentFlags) includingPrevious(prev agentFlags) agentFlags {
+	out := agentFlags{codex: f.codex || prev.codex, claude: f.claude || prev.claude,
+		dsh: f.dsh || prev.dsh, antigravity: f.antigravity || prev.antigravity,
+		desktop: make(map[string]bool)}
+	for _, d := range desktopAgents {
+		out.desktop[d.id] = f.desktop[d.id] || prev.desktop[d.id]
+	}
+	return out
+}
+
 func readJSON(path string, limit int64, target any) bool {
 	f, e := os.Open(path)
 	if e != nil {
@@ -790,7 +838,17 @@ func readJSON(path string, limit int64, target any) bool {
 	defer f.Close()
 	return json.NewDecoder(io.LimitReader(f, limit)).Decode(target) == nil
 }
-func statusFileAt(paths []string, source string, now time.Time) *harness {
+
+// Writers can briefly truncate or replace a status file. Cache only the
+// decoded override (never the merged session or hook state).
+type statusCache map[string]cachedStatus
+
+type cachedStatus struct {
+	h      harness
+	readAt time.Time
+}
+
+func (cache statusCache) read(paths []string, source string, now time.Time) *harness {
 	for _, path := range paths {
 		var h harness
 		if !readJSON(path, 128<<10, &h) {
@@ -800,6 +858,7 @@ func statusFileAt(paths []string, source string, now time.Time) *harness {
 			h.Source = source
 		}
 		if h.Running != nil && !*h.Running {
+			delete(cache, source)
 			return nil
 		}
 		if h.UpdatedAtMs == 0 {
@@ -808,11 +867,19 @@ func statusFileAt(paths []string, source string, now time.Time) *harness {
 			}
 		}
 		if now.UnixMilli()-h.UpdatedAtMs > 120000 {
+			delete(cache, source)
 			return nil
 		}
 		h.quotaWindows = h.validAt(now)
+		cache[source] = cachedStatus{h, now}
 		return &h
 	}
+	if prev, ok := cache[source]; ok && now.Sub(prev.readAt) < 2*time.Second && now.UnixMilli()-prev.h.UpdatedAtMs <= 120000 {
+		h := prev.h
+		h.quotaWindows = h.validAt(now)
+		return &h
+	}
+	delete(cache, source)
 	return nil
 }
 
@@ -1097,6 +1164,9 @@ func mergeStatus(override *harness, base harness) *harness {
 		b := base
 		return &b
 	}
+	if override.Stage == "" {
+		override.Stage, override.StageLabel = base.Stage, base.StageLabel
+	}
 	if override.Source == "" {
 		override.Source = base.Source
 	}
@@ -1201,8 +1271,6 @@ func (a *app) monitorHarness() {
 		a.sources = nil
 		a.openSource = ""
 		a.agentRects = nil
-		a.agentRegions = nil
-		a.agentRadii = nil
 		a.setExpanded(a.expanded, "")
 		a.visibility()
 		return
@@ -1257,7 +1325,9 @@ func (a *app) monitorHarness() {
 		var cdxQuota, agyQuota, cldQuota quotaPoller
 
 		var scan time.Time
-		var flags agentFlags
+		var flags, previousScan agentFlags
+		var codexFiles, agyFiles, claudeFiles sessionScan
+		statuses := make(statusCache)
 		for ctx.Err() == nil {
 			now := time.Now()
 			// Drain manual quota refresh requests immediately.
@@ -1292,7 +1362,10 @@ func (a *app) monitorHarness() {
 
 			if now.Sub(scan) >= 2*time.Second {
 				scan = now
-				flags = detectRunningAgents()
+				if current, ok := scanRunningAgents(); ok {
+					flags = current.includingPrevious(previousScan)
+					previousScan = current
+				}
 				for _, d := range desktops {
 					d.preferredID = pref[d.id]
 					d.scan(userProfile, os.Getenv("APPDATA"), flags.desktop[d.id], now)
@@ -1303,7 +1376,7 @@ func (a *app) monitorHarness() {
 					dshSession = sessionTail{ledger: dshSession.ledger}
 				}
 				if cfg.CodexEnabled && flags.codex {
-					cands := recentCodexSessions(codexDir, 5, 24*time.Hour)
+					cands := codexFiles.observe(recentCodexSessions(codexDir, 5, 24*time.Hour))
 					keep := make(map[string]bool, len(cands))
 					for _, cand := range cands {
 						keep[cand.path] = true
@@ -1321,11 +1394,12 @@ func (a *app) monitorHarness() {
 						}
 					}
 				} else {
-					codexPool = make(map[string]*codexTail)
+					codexFiles = nil
+					clear(codexPool)
 					cdxQuota = quotaPoller{}
 				}
 				if cfg.AntigravityEnabled && flags.antigravity {
-					cands := recentAntigravitySessions(agyBrainDirs, 5)
+					cands := agyFiles.observe(recentAntigravitySessions(agyBrainDirs, 5))
 					keep := make(map[string]bool, len(cands))
 					for _, cand := range cands {
 						keep[cand.path] = true
@@ -1342,17 +1416,19 @@ func (a *app) monitorHarness() {
 						}
 					}
 				} else {
-					agyPool = make(map[string]*antigravityTail)
+					agyFiles = nil
+					clear(agyPool)
 					agyQuota = quotaPoller{}
 				}
 				if cfg.ClaudeEnabled {
-					cands := recentProjectSessions(claudeDir, 5)
+					cands := claudeFiles.observe(recentProjectSessions(claudeDir, 5))
 					cldHasFile = len(cands) > 0
 					if cldHasFile {
 						cldMtime = cands[0].mtime
 					}
 					if !flags.claude && !(cldHasFile && now.Sub(cldMtime) <= 120*time.Second) {
-						claudePool = make(map[string]*claudeTail)
+						claudeFiles = nil
+						clear(claudePool)
 						cldQuota = quotaPoller{}
 					} else {
 						keep := make(map[string]bool, len(cands))
@@ -1372,7 +1448,7 @@ func (a *app) monitorHarness() {
 						}
 					}
 				} else {
-					claudePool = make(map[string]*claudeTail)
+					clear(claudePool)
 					cldHasFile = false
 				}
 			}
@@ -1380,7 +1456,7 @@ func (a *app) monitorHarness() {
 			var sources []*harness
 
 			if cfg.DshEnabled {
-				ov := statusFileAt([]string{filepath.Join(root, "dsh-status.json"), filepath.Join(dshHome, "winisland-status.json")}, sourceDsh, now)
+				ov := statuses.read([]string{filepath.Join(root, "dsh-status.json"), filepath.Join(dshHome, "winisland-status.json")}, sourceDsh, now)
 				if flags.dsh && dec != nil {
 					if dshSession.path != "" {
 						dshSession.pump(dec)
@@ -1394,7 +1470,7 @@ func (a *app) monitorHarness() {
 			}
 
 			if cfg.CodexEnabled {
-				ov := statusFileAt([]string{filepath.Join(root, "codex-status.json")}, sourceCodex, now)
+				ov := statuses.read([]string{filepath.Join(root, "codex-status.json")}, sourceCodex, now)
 				if flags.codex {
 					q := cdxQuota.refresh(ctx, now, codexAuth, 30*time.Second, fetchCodexQuota)
 					var snaps []harness
@@ -1404,7 +1480,8 @@ func (a *app) monitorHarness() {
 							ct.enrichFromSQLite(codexHome)
 						}
 						snaps = append(snaps, ct.withQuota(now, q, cdxQuota.modified))
-						if newestQuota == nil || ct.quotaAt.After(newestQuota.quotaAt) {
+						if newestQuota == nil || ct.quotaAt.After(newestQuota.quotaAt) ||
+							(ct.quotaAt.Equal(newestQuota.quotaAt) && ct.tail.path < newestQuota.tail.path) {
 							newestQuota = ct
 						}
 					}
@@ -1429,7 +1506,7 @@ func (a *app) monitorHarness() {
 			}
 
 			if cfg.AntigravityEnabled {
-				ov := statusFileAt([]string{filepath.Join(root, "antigravity-status.json")}, sourceAntigravity, now)
+				ov := statuses.read([]string{filepath.Join(root, "antigravity-status.json")}, sourceAntigravity, now)
 				if flags.antigravity {
 					q := agyQuota.refresh(ctx, now, agyDaemonDir, time.Minute, fetchAntigravityQuota)
 					var snaps []harness
@@ -1455,7 +1532,7 @@ func (a *app) monitorHarness() {
 			}
 
 			if cfg.ClaudeEnabled {
-				ov := statusFileAt([]string{filepath.Join(root, "claude-status.json")}, sourceClaude, now)
+				ov := statuses.read([]string{filepath.Join(root, "claude-status.json")}, sourceClaude, now)
 				claudeActive := flags.claude || (cldHasFile && now.Sub(cldMtime) <= 120*time.Second)
 				if claudeActive {
 					q := cldQuota.refresh(ctx, now, claudeCred, 5*time.Minute, fetchClaudeQuota)
@@ -1479,7 +1556,7 @@ func (a *app) monitorHarness() {
 			}
 
 			for _, d := range desktops {
-				ov := statusFileAt([]string{filepath.Join(root, d.id+"-status.json")}, d.id, now)
+				ov := statuses.read([]string{filepath.Join(root, d.id+"-status.json")}, d.id, now)
 				if flags.desktop[d.id] {
 					sources = append(sources, mergeStatus(ov, d.snapshot(ctx, now)))
 				} else if ov != nil {
@@ -1506,24 +1583,11 @@ func (a *app) monitorHarness() {
 				}
 				ordered := sortSources(sources)
 				a.sources = ordered
-				if a.openSource != "" {
-					found := false
-					for _, s := range ordered {
-						if s.Source == a.openSource {
-							found = true
-							break
-						}
-					}
-					if !found {
-						a.openSource = ""
-					}
-				}
-				picked := pickActive(ordered, a.openSource)
-				a.dsh = picked
-				a.dshOpen = a.openSource != ""
-				if picked == nil && a.openSource != "" {
+				if a.openSource != "" && a.findSource(a.openSource) == nil {
 					a.setExpanded(a.expanded, "")
 				}
+				a.dsh = pickActive(ordered, a.openSource)
+				a.dshOpen = a.openSource != ""
 				// Auto-expand on alert transitions (never steal focus!).
 				if alert != nil && !a.expanded {
 					shouldExpand := cfg.AutoExpandAlerts
@@ -1567,34 +1631,39 @@ func (a *app) islandSurfaceColor(cfg config) ui.Color {
 		op = 1.0
 	}
 	op = clamp32(op, 0.55, 1.0)
-	if cfg.Placement == placements[5] && cfg.TaskbarBgMatch {
+	if a.isTaskbarModeNow(cfg) && cfg.TaskbarBgMatch {
 		return ui.Hex("#16161a").Alpha(min(op, 0.88))
 	}
 	return black.Alpha(op)
 }
 
-func (a *app) drawAgentPillContent(p *ui.Painter, h *harness, ico *ui.Bitmap, r ui.Rect, cfg config, mode string, alpha float32, needPulse bool, pulse float32) {
+func (a *app) drawAgentPillContent(p *ui.Painter, h *harness, ico *ui.Bitmap, r ui.Rect, cfg config, mode string, alpha, naturalW float32, needPulse bool, pulse float32) {
 	cy := r.Y + r.H/2
 	dot := stageColor(h.Stage)
 	spec := effectivePillSpec(mode, cfg, h)
 	primary, secondary := h.specMetrics(spec)
 	showIcon := ico != nil && spec.Icon && alpha > 0.2
 	showDot := spec.Dot
-	showGraph := spec.QuotaGraph && h.hasQuotaRing()
+	showGraph := spec.QuotaGraph && h.quotaSlot()
 	gw := quotaWidgetWidth(cfg, h)
+	if showGraph && cfg.QuotaStyle == quotaStyles[1] {
+		gw = max(compactBarWidth, gw-max(0, naturalW-r.W))
+	}
 
-	if r.W <= 50 {
-		primary, secondary = "", ""
-		showDot = false
-		showGraph = false
-		showIcon = ico != nil && alpha > 0.2
+	// Respect narrow custom layouts (for example, status without an icon).
+	// Only use the icon fallback when the selected content cannot fit.
+	minGraphW := pillPadX*2 + gw
+	if showIcon {
+		minGraphW += pillIconSize + pillRingGap
 	}
-	minGraphW := pillPadX*2 + pillIconSize + pillRingGap + gw - 2
-	if showGraph && r.W < minGraphW {
+	if showDot {
+		minGraphW += pillDotSize + pillDotGap
+	}
+	if r.W < minGraphW-1 {
 		showGraph = false
 	}
-	if showGraph && primary != "" && r.W < minGraphW+28 {
-		secondary = ""
+	if r.W <= 50 && showIcon && !showGraph && (primary != "" || secondary != "") {
+		primary, secondary, showDot = "", "", false
 	}
 	iconOnly := primary == "" && secondary == "" && !showDot && !showGraph
 	px := r.X + pillPadX
@@ -1620,16 +1689,16 @@ func (a *app) drawAgentPillContent(p *ui.Painter, h *harness, ico *ui.Bitmap, r 
 	}
 	rightX := r.X + r.W - pillPadX
 	if showGraph {
-		usedW := drawQuotaGraphic(p, rightX, cy, cfg, h, alpha)
+		usedW := drawQuotaGraphic(p, rightX, cy, gw, cfg, h, alpha)
 		rightX -= usedW + pillRingGap
 	}
-	if secondary != "" && r.W > 78 {
+	if secondary != "" {
 		sc := dim.Alpha(alpha)
 		if strings.Contains(secondary, "!") {
 			sc = ui.Hex("#ffbf70").Alpha(alpha)
 		}
 		tw := measure(p, secondary, 10.5)
-		if rightX-tw > px+8 {
+		if rightX-tw >= px-1 && (primary == "" || rightX-tw >= px+pillSecGap+measure(p, primary, 11.5)-1) {
 			p.Text(rightX-tw, cy-7, secondary, 10.5, sc)
 			rightX -= tw + pillSecGap
 		}
@@ -1691,7 +1760,7 @@ func (a *app) drawStackedCard(p *ui.Painter, h *harness, ico *ui.Bitmap, r ui.Re
 	})
 }
 
-func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph float32, mode string) []agentActionHit {
+func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph, naturalW float32, mode string) []agentActionHit {
 	if h == nil || r.W <= 1 || r.H <= 1 {
 		return nil
 	}
@@ -1701,7 +1770,7 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph floa
 	rad := min(r.H/2, radius)
 	bg := a.islandSurfaceColor(cfg)
 	p.Fill(r, bg, rad)
-	if cfg.Placement == placements[5] && cfg.TaskbarBgMatch && morph < 0.7 {
+	if a.isTaskbarModeNow(cfg) && cfg.TaskbarBgMatch && morph < 0.7 {
 		p.Stroke(r, white.Alpha(0.11), rad, 1)
 	}
 	var pending *pendingApproval
@@ -1721,7 +1790,7 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph floa
 		// Compact pill layer (fades out as morph increases).
 		if morph < 0.7 {
 			alpha := max(0, min(1, 1-morph/0.55))
-			a.drawAgentPillContent(p, h, ico, r, cfg, mode, alpha, needPulse, pulse)
+			a.drawAgentPillContent(p, h, ico, r, cfg, mode, alpha, naturalW, needPulse, pulse)
 		}
 
 		// Expanded card layer (fades in as morph approaches 1).

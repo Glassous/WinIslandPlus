@@ -19,11 +19,11 @@ const (
 )
 
 var root = filepath.Join(os.Getenv("LOCALAPPDATA"), appName)
-var placements = []string{"顶部居中", "左上角", "右上角", "底部居中", "自定义", "系统底栏"}
+var placements = []string{"顶部居中", "左上角", "右上角", "底部居中", "自定义", "任务栏模式"}
 var styles = []string{"歌词", "频谱", "进度环"}
 var agentModes = []string{"状态与用量", "上下文长度", "额度 (5h/周)", "简化额度", "精简图标", "堆叠模式", "自定义组合"}
 var quotaStyles = []string{"双环", "双线"}
-var fpsModes = []string{"常驻关", "仅全屏应用", "常驻开"}
+var fpsModes = []string{"常驻不显示", "仅全屏应用", "常驻显示"}
 var fpsFormats = []string{"数值 + FPS", "仅数值", "FPS + 帧时间"}
 var stackExpandModes = []string{"精简图标", "简化额度", "状态与用量", "自定义组合"}
 
@@ -103,48 +103,48 @@ func (s pillSpec) summary() string {
 }
 
 type config struct {
-	DshEnabled, CodexEnabled, AntigravityEnabled, ClaudeEnabled   bool
-	GrokBuildEnabled, WorkBuddyEnabled, TraeEnabled, QoderEnabled bool
-	CodeBuddyEnabled, OpenCodeEnabled, ZCodeEnabled               bool
+	DshEnabled, CodexEnabled, AntigravityEnabled, ClaudeEnabled                  bool
+	GrokBuildEnabled, WorkBuddyEnabled, TraeEnabled, QoderEnabled                bool
+	CodeBuddyEnabled, OpenCodeEnabled, ZCodeEnabled                              bool
 	AutoExpandAlerts, AutoExpandOnDone, NotifyToast, NotifySound, PreferDeepLink bool
-	HookBridgeEnabled                                             bool
-	NotifyDismissSeconds                                          float64
-	ApprovalTimeoutSeconds                                        float64
-	AgentMode                                                     string
-	PillSpec                                                      pillSpec
-	PillSpecInit                                                  bool
-	IdleCompactIcon                                               bool
-	QuotaStyle                                                    string
-	QuotaBarWidth                                                 float64
-	StackOverlap                                                  float64
-	StackMaxIcons                                                 float64
-	StackExpandMode                                               string
-	KeepFullMediaPill                                             bool
-	PillWidth, AnchorX, AnchorY                                   float64
-	PillGap                                                       float64
-	PillOpacity                                                   float64
-	AmbientGlow                                                   bool
-	GlowIntensity                                                 float64
-	TwoLineLyrics                                                 bool
-	Monitor                                                       int64
-	Placement, Style                                              string
-	Persistent, PauseCollapse, IdleCollapse, Highlight, Online    bool
-	IdleSeconds                                                   float64
-	FPSMode                                                       string
-	FPSFormat                                                     string
-	FPSWarnLow                                                    float64
-	FPSWarnMid                                                    float64
-	FPSIgnoreList                                                 string
-	FPSIntervalMs                                                 float64
-	FullscreenCustomEnabled                                       bool
-	FullscreenAnchorX                                             float64
-	FullscreenAnchorY                                             float64
-	FullscreenClickThrough                                        bool
-	FullscreenKeepOnTop                                           bool
-	TaskbarLeftOffset                                             float64
-	TaskbarMaxWidth                                               float64
-	TaskbarBgMatch                                                bool
-	Offset                                                        map[string]int
+	HookBridgeEnabled                                                            bool
+	NotifyDismissSeconds                                                         float64
+	ApprovalTimeoutSeconds                                                       float64
+	AgentMode                                                                    string
+	PillSpec                                                                     pillSpec
+	PillSpecInit                                                                 bool
+	IdleCompactIcon                                                              bool
+	QuotaStyle                                                                   string
+	QuotaBarWidth                                                                float64
+	StackOverlap                                                                 float64
+	StackMaxIcons                                                                float64
+	StackExpandMode                                                              string
+	KeepFullMediaPill                                                            bool
+	PillWidth, AnchorX, AnchorY                                                  float64
+	PillGap                                                                      float64
+	PillOpacity                                                                  float64
+	AmbientGlow                                                                  bool
+	GlowIntensity                                                                float64
+	TwoLineLyrics                                                                bool
+	Monitor                                                                      int64
+	Placement, Style                                                             string
+	Persistent, PauseCollapse, IdleCollapse, Highlight, Online                   bool
+	IdleSeconds                                                                  float64
+	FPSMode                                                                      string
+	FPSFormat                                                                    string
+	FPSWarnLow                                                                   float64
+	FPSWarnMid                                                                   float64
+	FPSIgnoreList                                                                string
+	FPSIntervalMs                                                                float64
+	FullscreenCustomEnabled                                                      bool
+	FullscreenAnchorX                                                            float64
+	FullscreenAnchorY                                                            float64
+	FullscreenClickThrough                                                       bool
+	FullscreenKeepOnTop                                                          bool
+	TaskbarLeftOffset                                                            float64
+	TaskbarMaxWidth                                                              float64
+	TaskbarBgMatch                                                               bool
+	Offset                                                                       map[string]int
 }
 
 func containsStr(slice []string, val string) bool {
@@ -224,6 +224,9 @@ func normalizeConfig(cfg *config) {
 	if cfg.Offset == nil {
 		cfg.Offset = map[string]int{}
 	}
+	if cfg.Placement == "系统底栏" || cfg.Placement == "底栏模式" || cfg.Placement == "系统底栏模式" {
+		cfg.Placement = placements[5]
+	}
 	if !containsStr(placements, cfg.Placement) {
 		cfg.Placement = placements[0]
 	}
@@ -235,6 +238,14 @@ func normalizeConfig(cfg *config) {
 	}
 	if !containsStr(quotaStyles, cfg.QuotaStyle) {
 		cfg.QuotaStyle = quotaStyles[0]
+	}
+	switch cfg.FPSMode {
+	case "常驻关":
+		cfg.FPSMode = fpsModes[0]
+	case "常驻开":
+		cfg.FPSMode = fpsModes[2]
+	case "仅全屏应用时显示":
+		cfg.FPSMode = fpsModes[1]
 	}
 	if !containsStr(fpsModes, cfg.FPSMode) {
 		cfg.FPSMode = fpsModes[1]
@@ -459,6 +470,7 @@ func (a *app) openSettings() {
 		a.settings = nil
 		a.draft = nil
 		a.drag = nil
+		a.syncFPSState()
 		a.visibility()
 		a.place()
 		a.updateClickThrough()

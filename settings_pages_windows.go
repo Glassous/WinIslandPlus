@@ -106,7 +106,7 @@ func (a *app) renderSettingsHome(c *ui.Context, d *draft, th settingsTheme) {
 
 	stSection(c, th, "外观与展示")
 	ui.Column(c).FillWidth().Background(th.cardBg).Border(1, th.cardStroke).Radius(10).Padding(4, 4).Gap(2).Children(func() {
-		navRow("◉", "外观与位置", "显示样式、屏幕位置、系统底栏微调、透明度与氛围光", d.cfg.Style+" · "+d.cfg.Placement, "appearance")
+		navRow("◉", "外观与位置", "显示样式、屏幕位置、任务栏微调、透明度与氛围光", d.cfg.Style+" · "+d.cfg.Placement, "appearance")
 		divider()
 		navRow("◫", "折叠显示", "图形化演示、堆叠模式、双环/双线与自由组合搭配", collapseSummary, "collapse")
 		divider()
@@ -122,7 +122,7 @@ func (a *app) renderSettingsHome(c *ui.Context, d *draft, th settingsTheme) {
 	ui.Column(c).FillWidth().Background(th.cardBg).Border(1, th.cardStroke).Radius(10).Padding(4, 4).Gap(2).Children(func() {
 		navRow("◈", "AI 状态岛与工具", "启用或禁用各个 AI 编程工具的状态监测", fmt.Sprintf("%d / %d 个", onAgents, totalAgents), "ai")
 		divider()
-		navRow("⚡", "帧率显示", "常驻开 / 仅全屏应用 / 常驻关、格式与阈值着色", d.cfg.FPSMode, "fps")
+		navRow("⚡", "帧率显示", "显示策略、采样间隔、格式与阈值着色", d.cfg.FPSMode, "fps")
 		divider()
 		navRow("🔔", "通知与实时审批", "自动展开、系统通知、提示音、Hook 实时审批接入", notifySummary, "notify")
 	})
@@ -251,7 +251,7 @@ func (a *app) renderCollapsePage(c *ui.Context, d *draft, th settingsTheme) {
 						ar := rect(curX, py, widths[i], ph)
 						p.Fill(ar, a.islandSurfaceColor(d.cfg), ph/2)
 						p.Stroke(ar, white.Alpha(0.10), ph/2, 1)
-						a.drawAgentPillContent(p, m, a.agentIcon(m.Source), ar, d.cfg, effMode, 1, m.Stage == "waiting", pulse)
+						a.drawAgentPillContent(p, m, a.agentIcon(m.Source), ar, d.cfg, effMode, 1, ar.W, m.Stage == "waiting", pulse)
 						curX += widths[i] + gap
 					}
 				}
@@ -477,7 +477,7 @@ func (a *app) renderAppearancePage(c *ui.Context, d *draft, th settingsTheme) {
 	})
 
 	if d.cfg.Placement == placements[5] {
-		stSection(c, th, "系统底栏模式（天气组件右侧空白区）")
+		stSection(c, th, "任务栏模式（天气组件右侧空白区）")
 		stCard(c, th, func() {
 			stRow(c, th, "左侧起始偏移", func() {
 				ui.Slider(c, &d.cfg.TaskbarLeftOffset, 0, 600).Width(150)
@@ -487,8 +487,8 @@ func (a *app) renderAppearancePage(c *ui.Context, d *draft, th settingsTheme) {
 				ui.Slider(c, &d.cfg.TaskbarMaxWidth, 160, 900).Width(150)
 				ui.Text(c, fmt.Sprintf("%.0f px", d.cfg.TaskbarMaxWidth)).FontSize(12).TextColor(th.textSecondary).Width(48)
 			})
-			stToggle(c, th, "融合底栏半透明深色", &d.cfg.TaskbarBgMatch)
-			ui.Text(c, "胶囊垂直居中嵌在底栏内，点击展开时卡片自动向上弹出；关闭天气小组件时可调小左侧偏移。").FontSize(11).TextColor(th.textSecondary)
+			stToggle(c, th, "融合任务栏半透明深色", &d.cfg.TaskbarBgMatch)
+			ui.Text(c, "胶囊在任务栏内垂直居中，展开时向屏幕内侧弹出。空间不足时优先缩短歌词。").FontSize(11).TextColor(th.textSecondary)
 		})
 	}
 
@@ -555,7 +555,7 @@ func (a *app) renderAIToolsPage(c *ui.Context, d *draft, th settingsTheme) {
 }
 
 func (a *app) renderFPSPage(c *ui.Context, d *draft, th settingsTheme) {
-	oldMode := d.cfg.FPSMode
+	oldMode, oldFormat := d.cfg.FPSMode, d.cfg.FPSFormat
 
 	stSection(c, th, "显示策略")
 	ui.Row(c).FillWidth().Gap(8).Children(func() {
@@ -570,24 +570,26 @@ func (a *app) renderFPSPage(c *ui.Context, d *draft, th settingsTheme) {
 				border = th.accent
 				fg = th.accent
 			}
-			b := ui.Column(c).Grow(1).Background(bg).Border(1.5, border).Radius(10).Padding(10, 8).Gap(3).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+			b := ui.Column(c).Key(modeVal).Grow(1).Background(bg).Border(1.5, border).Radius(10).Padding(10, 8).Gap(3).AlignItems(ui.Center).Cursor(ui.CursorPointer)
 			b.Children(func() {
-				ui.Text(c, modeVal).FontSize(13).Bold().TextColor(fg)
+				ui.Text(c, modeVal).FontSize(13).Bold().TextColor(fg).PassThrough()
 				sub := "完全关闭，零采样"
 				if modeVal == fpsModes[1] {
-					sub = "游戏/全屏自动显示"
+					sub = "进入全屏后显示"
 				} else if modeVal == fpsModes[2] {
-					sub = "始终显示帧率胶囊"
+					sub = "桌面和应用中都显示"
 				}
-				ui.Text(c, sub).FontSize(10).TextColor(th.textSecondary)
+				ui.Text(c, sub).FontSize(10).TextColor(th.textSecondary).PassThrough()
 			})
 			if b.Clicked() {
 				d.cfg.FPSMode = modeVal
-				a.notifyDraftChanged()
 			}
 		}
 	})
 
+	if oldMode != d.cfg.FPSMode {
+		a.syncFPSState()
+	}
 	stSection(c, th, "采样源状态")
 	stCard(c, th, func() {
 		srcText := "未启用"
@@ -604,8 +606,10 @@ func (a *app) renderFPSPage(c *ui.Context, d *draft, th settingsTheme) {
 				srcText = "采样中…"
 			}
 			valText = formatFPSLabel(a.fpsSnap, d.cfg.FPSFormat)
+		} else if shouldShowFPS(d.cfg, a.fsInfo.Active) {
+			srcText = "采样中…"
 		} else if d.cfg.FPSMode == fpsModes[1] {
-			srcText = "等待全屏应用（非全屏自动关闭采样）"
+			srcText = "等待全屏（普通最大化不触发）"
 		}
 		stRow(c, th, "当前采样源", func() { ui.Badge(c, srcText) })
 		stRow(c, th, "当前读数", func() { ui.Text(c, valText).FontSize(13.5).Bold().TextColor(th.accent) })
@@ -635,8 +639,14 @@ func (a *app) renderFPSPage(c *ui.Context, d *draft, th settingsTheme) {
 		ui.Text(c, "列表中的程序即使全屏也不会触发全屏位置切换或 FPS 自动显示。").FontSize(11).TextColor(th.textSecondary)
 	})
 
-	if oldMode != d.cfg.FPSMode {
-		a.notifyDraftChanged()
+	if oldMode != d.cfg.FPSMode || oldFormat != d.cfg.FPSFormat {
+		if a.win != nil {
+			a.visibility()
+			a.win.Invalidate()
+		}
+		if a.settings != nil {
+			a.settings.Invalidate()
+		}
 	}
 }
 
@@ -703,6 +713,7 @@ func (a *app) renderNotifyPage(c *ui.Context, d *draft, th settingsTheme) {
 }
 
 func (a *app) renderBehaviorPage(c *ui.Context, d *draft, th settingsTheme) {
+	before := d.cfg
 	stSection(c, th, "常规交互行为")
 	stCard(c, th, func() {
 		stToggle(c, th, "没有媒体时仍显示", &d.cfg.Persistent)
@@ -726,7 +737,6 @@ func (a *app) renderBehaviorPage(c *ui.Context, d *draft, th settingsTheme) {
 				if px, py, ok := screenBox.PointerPosition(); ok {
 					d.cfg.FullscreenAnchorX = clamp64(float64(px-d.fsBoxRect.X)/float64(d.fsBoxRect.W), 0, 1)
 					d.cfg.FullscreenAnchorY = clamp64(float64(py-d.fsBoxRect.Y)/float64(d.fsBoxRect.H), 0, 1)
-					a.notifyDraftChanged()
 				}
 			}
 			screenBox.Draw(func(p *ui.Painter, r ui.Rect) {
@@ -758,7 +768,6 @@ func (a *app) renderBehaviorPage(c *ui.Context, d *draft, th settingsTheme) {
 					if ui.Button(c, pt.label).Grow(1).Clicked() {
 						d.cfg.FullscreenAnchorX = pt.x
 						d.cfg.FullscreenAnchorY = pt.y
-						a.notifyDraftChanged()
 					}
 				}
 			})
@@ -772,9 +781,13 @@ func (a *app) renderBehaviorPage(c *ui.Context, d *draft, th settingsTheme) {
 			})
 		}
 		stToggle(c, th, "全屏游戏下鼠标点击穿透", &d.cfg.FullscreenClickThrough)
-		stToggle(c, th, "全屏与底栏置顶保活", &d.cfg.FullscreenKeepOnTop)
+		stToggle(c, th, "全屏与任务栏置顶保活", &d.cfg.FullscreenKeepOnTop)
 		ui.Text(c, "支持无边框全屏游戏/应用（基于显示器完整 Bounds）。独占 DirectX 全屏受限于 Windows 合成机制，需切为无边框窗口。").FontSize(11).TextColor(th.textSecondary)
 	})
+	if before.FullscreenCustomEnabled != d.cfg.FullscreenCustomEnabled || before.FullscreenAnchorX != d.cfg.FullscreenAnchorX ||
+		before.FullscreenAnchorY != d.cfg.FullscreenAnchorY || before.FullscreenKeepOnTop != d.cfg.FullscreenKeepOnTop {
+		a.notifyDraftChanged()
+	}
 }
 
 func (a *app) renderLyricsPage(c *ui.Context, d *draft, th settingsTheme, t track) {

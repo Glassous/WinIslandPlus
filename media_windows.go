@@ -370,6 +370,26 @@ func checkMedia() (track, bool) {
 	defer s.release()
 	return s.sample(track{}), m != nil
 }
+
+// Keep a display frame independent of the timeline baseline, which is
+// invalidated on skip/seek. Never issue commands against a held frame.
+type mediaDisplay struct {
+	last track
+	seen time.Time
+}
+
+func (d *mediaDisplay) observe(t track, now time.Time) (track, bool) {
+	if t.title != "" {
+		d.last, d.seen = t, now
+		return t, true
+	}
+	if now.Sub(d.seen) < 2500*time.Millisecond {
+		return d.last, false
+	}
+	d.last = track{}
+	return track{}, false
+}
+
 func mediaLoop(actions <-chan command, send func(track, string)) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -381,26 +401,21 @@ func mediaLoop(actions <-chan command, send func(track, string)) {
 	defer uninitRo.Call()
 	var m, s *object
 	var last track
-	var seen time.Time
+	var display mediaDisplay
 	for {
 		if m == nil {
 			m = manager()
 		}
 		s.release()
 		s = m.selectSession(last.player)
-		t := s.sample(last)
-		now := time.Now()
-		if t.title != "" {
-			seen = now
-		} else if now.Sub(seen) < time.Second {
-			t = last
-		} else {
-			m.release()
-			m = nil
+		t, live := display.observe(s.sample(last), time.Now())
+		if live || t.title == "" {
+			last = t
 		}
-		last = t
 		status := ""
 		if t.title == "" {
+			m.release()
+			m = nil
 			status = "等待播放器提供媒体信息"
 		}
 		send(t, status)
@@ -410,7 +425,7 @@ func mediaLoop(actions <-chan command, send func(track, string)) {
 		}
 		select {
 		case a := <-actions:
-			if s == nil || !now.Equal(seen) || a.key != t.key() {
+			if s == nil || !live || a.key != t.key() {
 				continue
 			}
 			var op *object
@@ -427,7 +442,6 @@ func mediaLoop(actions <-chan command, send func(track, string)) {
 				// Clear stale metadata/duration carried over from the previous track
 				// and give the player a brief moment to commit the new SMTC state.
 				last = track{player: t.player}
-				seen = time.Time{}
 				time.Sleep(150 * time.Millisecond)
 			}
 		case <-time.After(interval):

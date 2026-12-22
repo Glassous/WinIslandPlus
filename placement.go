@@ -2,6 +2,7 @@ package main
 
 import (
 	"math"
+	"slices"
 	"sort"
 
 	"github.com/egoist/mygo"
@@ -102,6 +103,9 @@ func (a *app) isBottomAnchoredNow(cfg config) bool {
 	if a.fsInfo.Active && cfg.FullscreenCustomEnabled {
 		return cfg.FullscreenAnchorY > 0.5
 	}
+	if a.isTaskbarModeNow(cfg) {
+		return !a.taskbar.Top
+	}
 	return isBottomAnchored(cfg)
 }
 
@@ -116,7 +120,7 @@ func anchorCenterX(cfg config, groupW float32) float32 {
 		return 15 + groupW/2
 	case placements[2]:
 		return width - 15 - groupW/2
-	case placements[5]: // 系统底栏: left-aligned in the taskbar slot
+	case placements[5]: // 任务栏模式: left-aligned in the taskbar slot
 		return 6 + groupW/2
 	case placements[4]:
 		b := mygo.Screen.PrimaryDisplay().WorkArea
@@ -195,18 +199,21 @@ func (a *app) computeTargetsMultiFull(cfg config, base, lyricPillW float32, expa
 	nAgents := len(sources)
 	anyOpen := (expanded && hasMedia) || openSource != ""
 
-	bottomPad := edgeMargin
+	edgePad := edgeMargin
 	maxRowW := float32(width) - 2*edgeMargin
 	if taskbarMode {
-		slot := detectTaskbarSlot(mygo.Screen.PrimaryDisplay(), cfg)
-		bottomPad = max(2, float32(slot.TaskbarH-int(pillH))/2)
-		maxRowW = min(maxRowW, float32(max(120, slot.Width-8)))
+		slot := a.taskbar
+		if slot.Width == 0 {
+			slot = taskbarSlot{Width: max(160, int(cfg.TaskbarMaxWidth)), Height: 48}
+		}
+		edgePad = max(0, (float32(slot.Height)-pillH)/2)
+		maxRowW = min(maxRowW, float32(max(120, slot.Width)))
 	}
 
-	pillY := edgeMargin
+	pillY := edgePad
 	cardY := pillY + pillH + rowGap
 	if bottom {
-		pillY = height - pillH - bottomPad
+		pillY = height - pillH - edgePad
 		cardY = pillY - rowGap - cardHeight
 	}
 
@@ -306,17 +313,56 @@ func (a *app) computeTargetsMultiFull(cfg config, base, lyricPillW float32, expa
 		pillRowW += fpsPillW
 	}
 
-	// Crowded row handling: shrink least active AI pills first down to 48px.
+	// Lyrics already scroll inside their clip. Give them the remaining width
+	// before reducing any agent, so each new line keeps the same AI layout.
+	shrinkMedia := func(floor float32) {
+		if hasMedia && !expanded && pillRowW > maxRowW {
+			cut := min(pillRowW-maxRowW, max(0, rowMediaW-floor))
+			rowMediaW -= cut
+			pillRowW -= cut
+		}
+	}
+	shrinkMedia(base)
+	// Prefer smaller gaps and the cover over dropping status and quota.
+	gaps := pillRowCount - 1
+	if hasMedia && !expanded {
+		gaps++
+	}
+	if fpsPillW > 0 {
+		gaps++
+	}
+	if pillRowW > maxRowW && gaps > 0 {
+		reduce := min(max(0, gap-4), (pillRowW-maxRowW)/float32(gaps))
+		gap -= reduce
+		pillRowW -= reduce * float32(gaps)
+	}
+	// A dual bar can get shorter without losing either quota or the label.
+	if taskbarMode && !stacked && cfg.QuotaStyle == quotaStyles[1] {
+		for i, h := range sources {
+			if pillRowW <= maxRowW {
+				break
+			}
+			if i == openIdx || !effectivePillSpec(effectiveMode, cfg, h).QuotaGraph {
+				continue
+			}
+			cut := min(max(0, quotaWidgetWidth(cfg, h)-compactBarWidth), pillRowW-maxRowW)
+			pillWidths[i] -= cut
+			pillRowW -= cut
+		}
+	}
+	shrinkMedia(pillH)
+	// Use stable source order for equal priorities, never activity timestamps.
+	// Under severe pressure retain an icon for each source.
 	const iconWidth = 48
 	if !stacked {
-		for pillRowW > maxRowW {
+		for pillRowW > maxRowW+0.01 {
 			idx := -1
 			for i, h := range sources {
 				if i == openIdx || pillWidths[i] <= iconWidth {
 					continue
 				}
 				if idx < 0 || stageRank(h.Stage) < stageRank(sources[idx].Stage) ||
-					(stageRank(h.Stage) == stageRank(sources[idx].Stage) && h.UpdatedAtMs < sources[idx].UpdatedAtMs) {
+					(stageRank(h.Stage) == stageRank(sources[idx].Stage) && !h.quotaSlot() && sources[idx].quotaSlot()) {
 					idx = i
 				}
 			}
@@ -327,16 +373,17 @@ func (a *app) computeTargetsMultiFull(cfg config, base, lyricPillW float32, expa
 			pillWidths[idx] = iconWidth
 		}
 	}
-	// If still wider than available space (e.g. KeepFullMediaPill in narrow taskbar slot), shrink media pill gracefully.
-	if hasMedia && !expanded && !mediaAsCircle && pillRowW > maxRowW {
-		overflowW := pillRowW - maxRowW
-		newMediaW := max(pillH, rowMediaW-overflowW)
-		pillRowW -= rowMediaW - newMediaW
-		rowMediaW = newMediaW
+	if stacked && pillRowW > maxRowW && stackVis > 1 {
+		cut := min(stackW-pillH, pillRowW-maxRowW)
+		stackW -= cut
+		stackOverlap = (stackW - pillH) / float32(stackVis-1)
+		pillRowW -= cut
 	}
 
 	refW := pillRowW
-	if anyOpen {
+	if openIdx >= 0 {
+		refW = max(refW, agentCardWidth)
+	} else if anyOpen {
 		refW = max(refW, cardWidth)
 	}
 	center := a.effectiveAnchorCenterX(cfg, refW)
@@ -365,7 +412,22 @@ func (a *app) computeTargetsMultiFull(cfg config, base, lyricPillW float32, expa
 		out.fps = rect(curX, pillY, fpsPillW, pillH)
 		curX += fpsPillW + gap
 	}
+	// In very narrow slots even the icons may not fit. Spill only the
+	// excess into a single row just outside the taskbar, clear of its buttons.
+	rowY := pillY
+	wrap := func(w float32) {
+		if taskbarMode && rowY == pillY && curX+w > 6+maxRowW+0.01 {
+			curX = 6
+			// Leave the taskbar entirely, including its inner padding.
+			rowY += pillH + rowGap + edgePad
+			if bottom {
+				rowY = pillY - pillH - rowGap - edgePad
+			}
+			cardY += rowY - pillY
+		}
+	}
 	if stacked {
+		wrap(stackW)
 		startX := curX
 		visStart := nAgents - stackVis
 		for pos, idx := range order {
@@ -373,18 +435,19 @@ func (a *app) computeTargetsMultiFull(cfg config, base, lyricPillW float32, expa
 			if slotIdx < 0 {
 				slotIdx = 0
 			}
-			out.agents[idx] = rect(startX+stackOverlap*float32(slotIdx), pillY, pillH, pillH)
+			out.agents[idx] = rect(startX+stackOverlap*float32(slotIdx), rowY, pillH, pillH)
 			out.agentRads[idx] = pillR
 			out.agentMorphs[idx] = 0
 		}
-		out.stackBounds = rect(startX, pillY, stackW, pillH)
+		out.stackBounds = rect(startX, rowY, stackW, pillH)
 		curX += stackW + gap
 	} else {
 		for i := range sources {
 			if i == openIdx {
 				continue
 			}
-			out.agents[i] = rect(curX, pillY, pillWidths[i], pillH)
+			wrap(pillWidths[i])
+			out.agents[i] = rect(curX, rowY, pillWidths[i], pillH)
 			out.agentRads[i] = pillR
 			out.agentMorphs[i] = 0
 			curX += pillWidths[i] + gap
@@ -392,10 +455,11 @@ func (a *app) computeTargetsMultiFull(cfg config, base, lyricPillW float32, expa
 	}
 
 	if hasMedia && !expanded {
-		out.media = rect(curX, pillY, rowMediaW, pillH)
+		wrap(rowMediaW)
+		out.media = rect(curX, rowY, rowMediaW, pillH)
 		out.mediaRad = pillR
 		out.mediaMorph = 0
-		out.mediaCircle = mediaAsCircle
+		out.mediaCircle = mediaAsCircle || rowMediaW == pillH
 	}
 
 	// Place expanded media card.
@@ -425,7 +489,10 @@ func (a *app) computeTargetsMultiFull(cfg config, base, lyricPillW float32, expa
 		}
 		dy := cardY
 		if bottom {
-			dy = max(4, pillY-rowGap-h)
+			h = min(h, rowY-rowGap-4)
+			dy = rowY - rowGap - h
+		} else {
+			h = min(h, height-dy-4)
 		}
 		out.agents[openIdx] = rect(dx, dy, aw, h)
 		out.agentRads[openIdx] = 22
@@ -448,31 +515,48 @@ func (a *app) computeTargets(cfg config, base, lyricPillW float32, expanded, dsh
 	return a.computeTargetsMulti(cfg, base, lyricPillW, expanded, openSrc, sources)
 }
 
-func (a *app) applyShapes(mediaRect ui.Rect, mediaR float32, agentRects []ui.Rect, agentRads []float32, fpsRect ui.Rect) {
-	a.frame = mediaRect
-	a.agentRects = agentRects
-	a.fpsRect = fpsRect
-	hit := boxRegion(mediaRect)
-	mr := float32(math.Round(float64(mediaR)))
-	fpsReg := boxRegion(fpsRect)
-	fpsRad := float32(math.Round(float64(fpsRect.H / 2)))
+// Leave the transparent corners clickable for underlying taskbar buttons.
+// Only the rounded ends need thin bands. The middle is one rectangle.
+func appendPillInput(out []mygo.Rectangle, r mygo.Rectangle) []mygo.Rectangle {
+	if r.Width <= 0 || r.Height <= 0 {
+		return out
+	}
+	radius := min(22, r.Height/2, r.Width/2)
+	for y := 0; y < radius; y += 2 {
+		h := min(2, radius-y)
+		dy := float64(radius-y) - float64(h)/2
+		inset := radius - int(math.Round(math.Sqrt(float64(radius*radius)-dy*dy)))
+		band := mygo.Rectangle{X: r.X + inset, Y: r.Y + y, Width: r.Width - 2*inset, Height: h}
+		out = append(out, band)
+		band.Y = r.Y + r.Height - y - h
+		out = append(out, band)
+	}
+	r.Y += radius
+	r.Height -= 2 * radius
+	if r.Height > 0 {
+		out = append(out, r)
+	}
+	return out
+}
+
+// Update hit testing without changing the visible HWND region. SetWindowRgn
+// also clips the composited frame, which can lag a moving pill by one frame.
+func (a *app) applyShapes(mediaRect ui.Rect, agentRects []ui.Rect, fpsRect ui.Rect) {
+	a.frame, a.agentRects, a.fpsRect = mediaRect, agentRects, fpsRect
+	hit, fps := boxRegion(mediaRect), boxRegion(fpsRect)
 	regs := make([]mygo.Rectangle, len(agentRects))
-	rads := make([]float32, len(agentRects))
-	changed := hit != a.region || mr != a.regionRadius || fpsReg != a.fpsRegion || len(regs) != len(a.agentRegions)
 	for i, r := range agentRects {
 		regs[i] = boxRegion(r)
-		rads[i] = float32(math.Round(float64(agentRads[i])))
-		if !changed && (regs[i] != a.agentRegions[i] || rads[i] != a.agentRadii[i]) {
-			changed = true
-		}
 	}
-	if changed && a.win != nil {
-		a.region = hit
-		a.regionRadius = mr
-		a.fpsRegion = fpsReg
-		a.fpsRadius = fpsRad
-		a.agentRegions = regs
-		a.agentRadii = rads
-		a.shape()
+	if a.win == nil || (a.region == hit && a.fpsRegion == fps && slices.Equal(regs, a.agentRegions)) {
+		return
 	}
+	a.region, a.fpsRegion, a.agentRegions = hit, fps, regs
+	input := make([]mygo.Rectangle, 0, 24*(2+len(regs)))
+	input = appendPillInput(input, hit)
+	input = appendPillInput(input, fps)
+	for _, r := range regs {
+		input = appendPillInput(input, r)
+	}
+	a.win.SetInputRegion(input)
 }

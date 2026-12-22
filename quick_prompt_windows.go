@@ -43,7 +43,7 @@ func (a *app) openQuickPrompt(h *harness) {
 	pw, ph := 420, 112
 	px := pos.X + (width-pw)/2
 	py := pos.Y + height - 8
-	if isBottomAnchored(a.layout()) {
+	if a.isBottomAnchoredNow(a.layout()) {
 		py = pos.Y - ph - 8
 	}
 

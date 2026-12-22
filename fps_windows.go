@@ -49,9 +49,9 @@ type fpsSnapshot struct {
 
 func shouldShowFPS(cfg config, fsActive bool) bool {
 	switch cfg.FPSMode {
-	case fpsModes[0]: // 常驻关
+	case fpsModes[0]: // 常驻不显示
 		return false
-	case fpsModes[2]: // 常驻开
+	case fpsModes[2]: // 常驻显示
 		return true
 	default: // 仅全屏应用
 		return fsActive
@@ -95,6 +95,7 @@ type fpsMonitor struct {
 	mu            sync.Mutex
 	enabled       bool
 	last          fpsSnapshot
+	lastReading   time.Time
 	prevTime      time.Time
 	prevFlipCount uint64
 	hAdapter      uint32
@@ -130,6 +131,7 @@ func (m *fpsMonitor) reset() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.last = fpsSnapshot{}
+	m.lastReading = time.Time{}
 	m.prevTime = time.Time{}
 	m.prevFlipCount = 0
 	m.hasFlipBase = false
@@ -146,6 +148,7 @@ func (m *fpsMonitor) sample(enabled bool, fgPID uint32, now time.Time) fpsSnapsh
 	if !enabled {
 		m.enabled = false
 		m.last = fpsSnapshot{}
+		m.lastReading = time.Time{}
 		m.prevTime = time.Time{}
 		m.hasFlipBase = false
 		m.emaFPS = 0
@@ -153,6 +156,9 @@ func (m *fpsMonitor) sample(enabled bool, fgPID uint32, now time.Time) fpsSnapsh
 	}
 	m.enabled = true
 
+	// Keep real readings through brief source dropouts instead of flashing
+	// the screen refresh rate while the driver reopens its adapter.
+	hold := m.last.Active && now.Sub(m.lastReading) < 2*time.Second
 	// Priority 1: RTSS Shared Memory V2 (true per-game FPS when RTSS / Afterburner is running).
 	if fps, ms, ok := m.readRTSSLocked(fgPID); ok {
 		if m.emaFPS <= 0 {
@@ -166,8 +172,11 @@ func (m *fpsMonitor) sample(enabled bool, fgPID uint32, now time.Time) fpsSnapsh
 			FrameMs: ms,
 			Source:  "RTSS",
 		}
-		m.last = snap
+		m.last, m.lastReading = snap, now
 		return snap
+	}
+	if hold && m.last.Source == "RTSS" {
+		return m.last
 	}
 
 	// Priority 2: D3DKMT VidPnSource flip counter (real hardware display flip rate, zero admin, zero injection).
@@ -193,8 +202,11 @@ func (m *fpsMonitor) sample(enabled bool, fgPID uint32, now time.Time) fpsSnapsh
 			FrameMs: ms,
 			Source:  "D3DKMT",
 		}
-		m.last = snap
+		m.last, m.lastReading = snap, now
 		return snap
+	}
+	if hold {
+		return m.last
 	}
 
 	// Priority 3: Monitor refresh rate fallback (EnumDisplaySettingsW).
@@ -212,7 +224,7 @@ func (m *fpsMonitor) sample(enabled bool, fgPID uint32, now time.Time) fpsSnapsh
 	if m.last.Active {
 		return m.last
 	}
-	return fpsSnapshot{Active: true, Value: 0, FrameMs: 0, Source: "D3DKMT"}
+	return fpsSnapshot{}
 }
 
 func (m *fpsMonitor) readRTSSLocked(targetPID uint32) (fps, frameMs float64, ok bool) {
@@ -385,4 +397,18 @@ func currentDisplayRefreshHz() int {
 		return 0
 	}
 	return hz
+}
+
+// Reserve the same space throughout warm-up and sampling.
+func fpsPill(cfg config, fullscreen bool, snap fpsSnapshot) (float32, string) {
+	if !shouldShowFPS(cfg, fullscreen) {
+		return 0, ""
+	}
+	label := "-- FPS"
+	if snap.Active {
+		label = formatFPSLabel(snap, cfg.FPSFormat)
+	} else if cfg.FPSFormat == fpsFormats[1] {
+		label = "--"
+	}
+	return fixedFPSPillWidth(cfg.FPSFormat), label
 }

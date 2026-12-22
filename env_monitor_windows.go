@@ -8,6 +8,8 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+
+	"github.com/egoist/mygo"
 )
 
 var (
@@ -19,13 +21,13 @@ var (
 )
 
 const (
-	eventSystemForeground = 0x0003
+	eventSystemForeground  = 0x0003
 	eventSystemMinimizeEnd = 0x0017
-	eventSystemDesktopSw  = 0x0020
-	eventObjectReorder    = 0x8004
-	winEventOutOfContext  = 0x0000
-	winEventSkipOwnProc   = 0x0002
-	wmQuit                = 0x0012
+	eventSystemDesktopSw   = 0x0020
+	eventObjectReorder     = 0x8004
+	winEventOutOfContext   = 0x0000
+	winEventSkipOwnProc    = 0x0002
+	wmQuit                 = 0x0012
 )
 
 type winMsg struct {
@@ -53,8 +55,10 @@ func getWinEventCB() uintptr {
 			if mainHWND == 0 || !hookTaskbarMode.Load() {
 				return 0
 			}
-			// Immediately lift back above Shell_TrayWnd before the next DWM compose pass!
-			ensureTopmostAboveTaskbar(mainHWND)
+			// Never run a Z-order walk or schedule timers for every child reorder.
+			if event == eventObjectReorder && (idObject != 0 || idChild != 0) {
+				return 0
+			}
 			if fn := hookWakeFn.Load(); fn != nil {
 				(*fn)()
 			}
@@ -64,26 +68,25 @@ func getWinEventCB() uintptr {
 	return winEventCBPtr
 }
 
-// envMonitor centralizes debounced fullscreen detection, FPS sampling, and
-// event-driven Z-order lock for taskbar mode (zero flicker on Alt+Tab).
 type envMonitor struct {
-	app      *app
-	cancel   context.CancelFunc
-	wakeCh   chan struct{}
-	hookCh   chan struct{}
-	hookMu   sync.Mutex
-	hookTID  uint32
+	app     *app
+	cancel  context.CancelFunc
+	wakeCh  chan struct{}
+	hookCh  chan struct{}
+	hookMu  sync.Mutex
+	hookTID uint32
 
 	stableFS     fullscreenInfo
 	pendingFS    fullscreenInfo
 	pendingCount int
+	pendingSince time.Time
 }
 
 func newEnvMonitor(a *app) *envMonitor {
 	return &envMonitor{
 		app:    a,
-		wakeCh: make(chan struct{}, 2),
-		hookCh: make(chan struct{}, 4),
+		wakeCh: make(chan struct{}, 1),
+		hookCh: make(chan struct{}, 1),
 	}
 }
 
@@ -160,192 +163,140 @@ func (em *envMonitor) runWinEventPump(ctx context.Context) {
 	}
 }
 
-// debounceFS requires two consecutive observations before flipping fullscreen
-// active state or switching monitors, preventing transient Alt+Tab flicker.
-func (em *envMonitor) debounceFS(obs fullscreenInfo, isTransient bool) (fs fullscreenInfo, changed bool) {
-	if isTransient {
-		return em.stableFS, false
-	}
-	sameAsStable := obs.Active == em.stableFS.Active && obs.Monitor.ID == em.stableFS.Monitor.ID
-	if sameAsStable {
+// Enter on two observations, but allow a short focus loss without unloading
+// the FPS sampler, changing click-through or moving the window.
+func (em *envMonitor) debounceFS(obs fullscreenInfo, transient bool) (fullscreenInfo, bool) {
+	return em.observeFullscreen(obs, transient, time.Now())
+}
+
+func (em *envMonitor) observeFullscreen(obs fullscreenInfo, transient bool, now time.Time) (fullscreenInfo, bool) {
+	if transient {
 		em.pendingCount = 0
-		em.pendingFS = obs
-		if obs.Active {
-			em.stableFS.PID = obs.PID
-			em.stableFS.HWND = obs.HWND
-			em.stableFS.ExeName = obs.ExeName
-			em.stableFS.Exclusive = obs.Exclusive
-		}
 		return em.stableFS, false
 	}
-	if em.pendingCount > 0 && obs.Active == em.pendingFS.Active && obs.Monitor.ID == em.pendingFS.Monitor.ID {
+	same := func(a, b fullscreenInfo) bool {
+		return a.Active == b.Active && (!a.Active || (a.Monitor.ID == b.Monitor.ID &&
+			a.Monitor.Bounds == b.Monitor.Bounds && a.Monitor.ScaleFactor == b.Monitor.ScaleFactor))
+	}
+	if same(obs, em.stableFS) {
+		em.pendingCount = 0
 		em.stableFS = obs
-		em.pendingCount = 0
-		return em.stableFS, true
+		return obs, false
 	}
-	em.pendingFS = obs
-	em.pendingCount = 1
-	return em.stableFS, false
+	if em.pendingCount == 0 || !same(obs, em.pendingFS) {
+		em.pendingFS, em.pendingSince, em.pendingCount = obs, now, 1
+		return em.stableFS, false
+	}
+	if !obs.Active && now.Sub(em.pendingSince) < 1500*time.Millisecond {
+		return em.stableFS, false
+	}
+	em.stableFS, em.pendingCount = obs, 0
+	return obs, true
 }
 
 func (em *envMonitor) start() {
 	em.stop()
 	ctx, cancel := context.WithCancel(context.Background())
 	em.cancel = cancel
-
-	sig := func() { em.signalHook() }
+	a := em.app
+	hwnd := a.win.NativeHandle()
+	hookTargetHWND.Store(hwnd)
+	sig := em.signalHook
 	hookWakeFn.Store(&sig)
 	go em.runWinEventPump(ctx)
 
 	go func() {
-		a := em.app
-		defer func() {
-			if a.fps != nil {
-				a.fps.close()
-			}
-			hookTargetHWND.Store(0)
-			hookTaskbarMode.Store(false)
-		}()
-
-		const tickDur = 300 * time.Millisecond
-		ticker := time.NewTicker(tickDur)
+		defer a.fps.close()
+		defer hookWakeFn.Store(nil)
+		defer hookTargetHWND.Store(0)
+		defer hookTaskbarMode.Store(false)
+		ticker := time.NewTicker(300 * time.Millisecond)
 		defer ticker.Stop()
-
-		// Prime FPS baseline once at startup so the first real reading arrives on the next tick.
-		var lastFPS time.Time
-		if shouldShowFPS(a.cfg, false) {
-			if snap := a.fps.sample(true, 0, time.Now()); snap.Active {
-				lastFPS = time.Now()
-				a.win.Update(func() {
-					a.fpsSnap = snap
-					a.win.Invalidate()
-				})
-			}
-		}
-
+		// One trailing check covers delayed Explorer raises even during an event storm.
+		recheck := time.NewTimer(time.Hour)
+		recheck.Stop()
+		defer recheck.Stop()
+		var lastHook, lastFPS, lastTaskbar time.Time
+		var snap fpsSnapshot
+		em.wake()
 		for {
-			fromHook := false
 			select {
 			case <-ctx.Done():
 				return
 			case <-em.hookCh:
-				fromHook = true
+				if hookTaskbarMode.Load() && time.Since(lastHook) >= 40*time.Millisecond {
+					ensureTopmostAboveTaskbar(hwnd)
+					lastHook = time.Now()
+					recheck.Reset(110 * time.Millisecond)
+				}
+				continue
+			case <-recheck.C:
+				if hookTaskbarMode.Load() {
+					ensureTopmostAboveTaskbar(hwnd)
+				}
+				continue
 			case <-em.wakeCh:
 			case <-ticker.C:
 			}
-			if ctx.Err() != nil {
-				return
-			}
 
-			var mainHWND uintptr
-			var own []uintptr
-			if a.win != nil {
-				mainHWND = a.win.NativeHandle()
-				own = append(own, mainHWND)
-			}
-			if a.settings != nil {
-				own = append(own, a.settings.NativeHandle())
-			}
-			if a.promptWin != nil {
-				own = append(own, a.promptWin.NativeHandle())
-			}
-
-			cfg := a.cfg
-			if a.draft != nil {
-				cfg = a.draft.cfg
-			}
-
-			// Update atomic flags used by the low-latency WinEventHook callback.
-			hookTargetHWND.Store(mainHWND)
-			tbActive := cfg.Placement == placements[5] && !(em.stableFS.Active && cfg.FullscreenCustomEnabled)
-			hookTaskbarMode.Store(tbActive)
-
-			// When woken by a foreground/reorder hook, do an immediate + delayed Z-order check
-			// so Explorer's slightly delayed taskbar raise cannot cover the island.
-			if fromHook {
-				if mainHWND != 0 && tbActive && !em.stableFS.Exclusive {
-					ensureTopmostAboveTaskbar(mainHWND)
-					time.AfterFunc(35*time.Millisecond, func() {
-						if ctx.Err() == nil && hookTaskbarMode.Load() {
-							ensureTopmostAboveTaskbar(mainHWND)
-						}
-					})
-					time.AfterFunc(110*time.Millisecond, func() {
-						if ctx.Err() == nil && hookTaskbarMode.Load() {
-							ensureTopmostAboveTaskbar(mainHWND)
-						}
-					})
-				}
-				continue
-			}
-
+			// Settings, draft, and window state belong to the UI thread. Sampling
+			// stays on this worker, which owns the previous reading and baseline.
+			var cfg config
+			mygo.RunOnMain(func() { cfg = a.layout() })
 			now := time.Now()
-			obs, transient := detectFullscreenChecked(own, cfg.FPSIgnoreList)
-			fs, fsChanged := em.debounceFS(obs, transient)
-
-			// Always guard taskbar Z-order in taskbar mode (even if another window is fullscreen/maximized),
-			// unless an exclusive D3D fullscreen app or custom fullscreen anchor is active.
-			if mainHWND != 0 {
-				if cfg.Placement == placements[5] && !fs.Exclusive && !(fs.Active && cfg.FullscreenCustomEnabled) {
-					ensureTopmostAboveTaskbar(mainHWND)
-				} else if fs.Active && cfg.FullscreenKeepOnTop && !fs.Exclusive && fs.HWND != 0 {
-					if isWindowCoveredBy(mainHWND, fs.HWND) {
-						raiseWindowTopMost(mainHWND)
-					}
+			obs, transient := detectFullscreenChecked(cfg.FPSIgnoreList)
+			fs, moved := em.debounceFS(obs, transient)
+			if cfg.FullscreenKeepOnTop && !fs.Exclusive {
+				if cfg.Placement == placements[5] && !(fs.Active && cfg.FullscreenCustomEnabled) {
+					ensureTopmostAboveTaskbar(hwnd)
+				}
+				if fs.Active && isWindowCoveredBy(hwnd, fs.HWND) {
+					raiseWindowTopMost(hwnd)
 				}
 			}
-
-			// Decide FPS sampling state without resetting in always-on mode.
-			fpsOn := shouldShowFPS(cfg, fs.Active)
-			interval := time.Duration(max(250, int(cfg.FPSIntervalMs))) * time.Millisecond
-			var newSnap fpsSnapshot
-			fpsChanged := false
-
-			if !fpsOn {
-				if a.fpsSnap.Active {
+			if !shouldShowFPS(cfg, fs.Active) {
+				if !lastFPS.IsZero() {
 					a.fps.reset()
-					newSnap = fpsSnapshot{}
-					fpsChanged = true
+					lastFPS, snap = time.Time{}, fpsSnapshot{}
 				}
-			} else if lastFPS.IsZero() || now.Sub(lastFPS) >= interval || !a.fpsSnap.Active {
+			} else if !snap.Active || now.Sub(lastFPS) >= time.Duration(max(250, int(cfg.FPSIntervalMs)))*time.Millisecond {
 				lastFPS = now
-				snap := a.fps.sample(true, fs.PID, now)
-				if snap.Active {
-					prev := a.fpsSnap
-					if !prev.Active || prev.Value != snap.Value || prev.Source != snap.Source ||
-						(cfg.FPSFormat == fpsFormats[2] && int(prev.FrameMs*10) != int(snap.FrameMs*10)) {
-						newSnap = snap
-						fpsChanged = true
-					}
+				if next := a.fps.sample(true, fs.PID, now); next.Active {
+					snap = next
 				}
 			}
 
-			// Zero UI-thread churn when nothing visible changed!
-			if !fpsChanged && !fsChanged {
-				continue
-			}
-
-			a.win.Update(func() {
+			mygo.RunOnMain(func() {
 				if ctx.Err() != nil {
 					return
 				}
-				if fsChanged {
-					a.fsInfo = fs
-				}
-				if fpsChanged {
-					a.fpsSnap = newSnap
-				}
-				curCfg := a.layout()
-				if fsChanged {
-					// Only move window when switching to/from a separate fullscreen anchor!
-					// Never call a.place() on ordinary window switches in taskbar mode.
-					if curCfg.FullscreenCustomEnabled {
+				cur := a.layout()
+				a.fsInfo = fs
+				a.updateTaskbarHook()
+				if moved {
+					if cur.FullscreenCustomEnabled {
 						a.place()
 					}
 					a.visibility()
 					a.updateClickThrough()
 				}
-				a.win.Invalidate()
+				if now.Sub(lastTaskbar) >= time.Second {
+					lastTaskbar = now
+					a.checkTaskbar()
+				}
+				next := snap
+				if !shouldShowFPS(cur, fs.Active) {
+					next = fpsSnapshot{}
+				}
+				prev := a.fpsSnap
+				a.fpsSnap = next
+				if moved || prev.Active != next.Active || prev.Value != next.Value || prev.Source != next.Source ||
+					(cur.FPSFormat == fpsFormats[2] && formatFPSLabel(prev, cur.FPSFormat) != formatFPSLabel(next, cur.FPSFormat)) {
+					a.win.Invalidate()
+					if a.settings != nil && a.draft != nil && a.draft.page == "fps" {
+						a.settings.Invalidate()
+					}
+				}
 			})
 		}
 	}()

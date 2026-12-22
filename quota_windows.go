@@ -210,6 +210,7 @@ type quotaResult struct {
 // buffered channel, so a response from a previous login can be discarded.
 type quotaPoller struct {
 	cached       quotaSnapshot
+	previous     quotaSnapshot // one unmerged response, with its original expiry
 	next         time.Time
 	backoffUntil time.Time
 	modified     time.Time
@@ -228,6 +229,9 @@ func (p *quotaPoller) refresh(ctx context.Context, now time.Time, path string, i
 	var modified time.Time
 	if info, err := os.Stat(path); err == nil {
 		modified = info.ModTime()
+	} else if !os.IsNotExist(err) {
+		// A sharing violation while the file is being written is not a logout.
+		return p.current(now, interval)
 	}
 	if !modified.Equal(p.modified) {
 		*p = quotaPoller{modified: modified}
@@ -253,9 +257,23 @@ func (p *quotaPoller) poll(ctx context.Context, now time.Time, path string, inte
 			ch <- quotaResult{q, status, ok}
 		}()
 	}
+	return p.current(now, interval)
+}
+
+func (p *quotaPoller) current(now time.Time, interval time.Duration) quotaSnapshot {
 	q := p.cached
-	if now.Sub(q.FetchedAt) > 2*interval {
+	if q.FetchedAt.IsZero() || now.Sub(q.FetchedAt) > 2*interval {
 		return quotaSnapshot{}
+	}
+	// A partial response can omit one window. Do not renew the lifetime
+	// of that window, cross plans, or bring it back after its reset.
+	if prev := p.previous; prev.PlanType == q.PlanType && !prev.FetchedAt.IsZero() && now.Sub(prev.FetchedAt) <= 2*interval {
+		w := prev.validAt(now)
+		w.overlay(q.quotaWindows)
+		q.quotaWindows = w
+		w = prev.thirdParty.validAt(now)
+		w.overlay(q.thirdParty)
+		q.thirdParty = w
 	}
 	q.quotaWindows = q.validAt(now)
 	q.thirdParty = q.thirdParty.validAt(now)
@@ -273,13 +291,19 @@ func (p *quotaPoller) accept(r quotaResult, now time.Time, interval time.Duratio
 			backoff := max(5*time.Minute, 2*interval)
 			p.next = now.Add(backoff)
 			p.backoffUntil = p.next
-		case http.StatusUnauthorized, http.StatusForbidden, http.StatusOK:
-			p.cached = quotaSnapshot{}
+		case http.StatusUnauthorized, http.StatusForbidden:
+			p.cached, p.previous = quotaSnapshot{}, quotaSnapshot{}
+		default:
+			// Allow a retry before a still-valid reading expires after a
+			// transient network failure or an unreadable response.
+			if !p.cached.FetchedAt.IsZero() && now.Sub(p.cached.FetchedAt) < 2*interval {
+				p.next = now.Add(min(interval, 10*time.Second))
+			}
 		}
 		return
 	}
 	p.backoffUntil = time.Time{}
-	p.cached = r.snapshot
+	p.previous, p.cached = p.cached, r.snapshot
 	if q := p.cached.period; q != nil {
 		if t := time.Unix(q.reset, 0); t.After(now) && t.Before(p.next) {
 			p.next = t

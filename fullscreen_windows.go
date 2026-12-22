@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -12,21 +13,22 @@ import (
 )
 
 var (
-	shell32                    = windows.NewLazySystemDLL("shell32.dll")
-	shQueryUserNotification    = shell32.NewProc("SHQueryUserNotificationState")
-	findWindowW                = user32.NewProc("FindWindowW")
-	getForegroundWindow        = user32.NewProc("GetForegroundWindow")
-	getClassNameW              = user32.NewProc("GetClassNameW")
-	getWindowThreadProcessId   = user32.NewProc("GetWindowThreadProcessId")
-	setWindowPos               = user32.NewProc("SetWindowPos")
-	getWindowLongPtrW          = user32.NewProc("GetWindowLongPtrW")
-	getNextWindow              = user32.NewProc("GetWindow")
+	shell32                  = windows.NewLazySystemDLL("shell32.dll")
+	shQueryUserNotification  = shell32.NewProc("SHQueryUserNotificationState")
+	findWindowW              = user32.NewProc("FindWindowW")
+	getForegroundWindow      = user32.NewProc("GetForegroundWindow")
+	getClassNameW            = user32.NewProc("GetClassNameW")
+	getWindowThreadProcessId = user32.NewProc("GetWindowThreadProcessId")
+	setWindowPos             = user32.NewProc("SetWindowPos")
+	monitorFromWindow        = user32.NewProc("MonitorFromWindow")
+	getMonitorInfoW          = user32.NewProc("GetMonitorInfoW")
+	isZoomed                 = user32.NewProc("IsZoomed")
+	isIconic                 = user32.NewProc("IsIconic")
+	getNextWindow            = user32.NewProc("GetWindow")
 )
 
 const (
-	qunsBusy                 = 2
 	qunsRunningD3DFullscreen = 3
-	qunsPresentationMode     = 4
 
 	hwndTopMost       = ^uintptr(0) // (HWND)-1
 	swpNoSize         = 0x0001
@@ -36,8 +38,6 @@ const (
 	swpAsyncWindowPos = 0x4000
 
 	gwHwndPrev = 3
-	wsCaption  = 0x00C00000
-	wsThick    = 0x00040000
 )
 
 type fullscreenInfo struct {
@@ -51,10 +51,7 @@ type fullscreenInfo struct {
 
 type taskbarSlot struct {
 	X, Y, Width, Height int
-	TaskbarTop          int
-	TaskbarH            int
-	WidgetsEnabled      bool
-	CenteredIcons       bool
+	Top                 bool
 }
 
 func windowClassName(hwnd uintptr) string {
@@ -112,115 +109,88 @@ func isIgnoredExe(exe, ignoreRaw string) bool {
 	return ignore[strings.TrimSuffix(low, ".exe")]
 }
 
-func matchDisplayForRect(wr winRect, dpiScale float64) (mygo.Display, bool) {
-	displays := mygo.Screen.Displays()
-	if len(displays) == 0 {
-		return mygo.Screen.PrimaryDisplay(), false
-	}
-	cx := float64(wr.Left+wr.Right) / 2
-	cy := float64(wr.Top+wr.Bottom) / 2
-	for _, d := range displays {
-		s := d.ScaleFactor
-		if s <= 0 {
-			s = dpiScale
-		}
-		if s <= 0 {
-			s = 1
-		}
-		// Display bounds in mygo are DIPs; compare against physical pixels or DIPs tolerantly.
-		bx, by := float64(d.Bounds.X), float64(d.Bounds.Y)
-		bw, bh := float64(d.Bounds.Width), float64(d.Bounds.Height)
-		if (cx >= bx && cx <= bx+bw && cy >= by && cy <= by+bh) ||
-			(cx/s >= bx && cx/s <= bx+bw && cy/s >= by && cy/s <= by+bh) {
-			return d, true
-		}
-	}
-	return mygo.Screen.PrimaryDisplay(), false
+// Compare native coordinates on the same monitor. A scaled work area can be
+// larger in pixels than the entire monitor in DIPs.
+func coversMonitor(w, bounds winRect) bool {
+	const tol = 4
+	return bounds.Right > bounds.Left && bounds.Bottom > bounds.Top &&
+		w.Left <= bounds.Left+tol && w.Top <= bounds.Top+tol &&
+		w.Right >= bounds.Right-tol && w.Bottom >= bounds.Bottom-tol
 }
 
-func rectCoversBounds(wr winRect, b mygo.Rectangle, scale float64) bool {
-	if scale <= 0 {
-		scale = 1
+func fullscreenBounds(w, bounds, work winRect, maximized bool) bool {
+	if !coversMonitor(w, bounds) {
+		return false
 	}
-	const tol = 4.0
-	covers := func(l, t, r, bt float64) bool {
-		return l <= float64(b.X)+tol &&
-			t <= float64(b.Y)+tol &&
-			r >= float64(b.X+b.Width)-tol &&
-			bt >= float64(b.Y+b.Height)-tol
+	// With auto-hide, a maximized window can extend past the desktop by
+	// its invisible resize borders. Real fullscreen can also report
+	// IsZoomed, particularly during browser and borderless game transitions.
+	if maximized && coversMonitor(work, bounds) {
+		return w.Left >= bounds.Left-4 && w.Top >= bounds.Top-4 &&
+			w.Right <= bounds.Right+4 && w.Bottom <= bounds.Bottom+4
 	}
-	if covers(float64(wr.Left), float64(wr.Top), float64(wr.Right), float64(wr.Bottom)) {
-		return true
-	}
-	return covers(float64(wr.Left)/scale, float64(wr.Top)/scale, float64(wr.Right)/scale, float64(wr.Bottom)/scale)
+	return true
 }
 
-func detectFullscreen(ownHWNDs []uintptr, ignoreList string) fullscreenInfo {
-	primary := mygo.Screen.PrimaryDisplay()
+func detectFullscreenChecked(ignoreList string) (fullscreenInfo, bool) {
 	fg, _, _ := getForegroundWindow.Call()
-	if fg == 0 {
-		return fullscreenInfo{Monitor: primary}
-	}
-	for _, own := range ownHWNDs {
-		if own != 0 && fg == own {
-			return fullscreenInfo{Monitor: primary}
-		}
-	}
-	cls := windowClassName(fg)
-	switch cls {
-	case "", "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
-		"Windows.UI.Core.CoreWindow", "TopLevelWindowForOverflowXamlIsland", "DV2ControlHost":
-		return fullscreenInfo{Monitor: primary}
-	}
+	return fullscreenForWindow(fg, uint32(os.Getpid()), ignoreList)
+}
 
+func fullscreenForWindow(fg uintptr, ownPID uint32, ignoreList string) (fullscreenInfo, bool) {
+	cls := windowClassName(fg)
+	if fg == 0 || isTransientSwitchWindow(cls) {
+		return fullscreenInfo{}, true
+	}
+	switch cls {
+	case "Progman", "WorkerW", "DV2ControlHost":
+		return fullscreenInfo{}, false
+	}
 	var pid uint32
 	getWindowThreadProcessId.Call(fg, uintptr(unsafe.Pointer(&pid)))
-	exe := processExeName(pid)
-	if isIgnoredExe(exe, ignoreList) {
-		return fullscreenInfo{Monitor: primary}
+	if pid == 0 || pid == ownPID {
+		return fullscreenInfo{}, true
 	}
-
+	if minimized, _, _ := isIconic.Call(fg); minimized != 0 {
+		return fullscreenInfo{}, true
+	}
+	var wr winRect
+	if ok, _, _ := getWindowRect.Call(fg, uintptr(unsafe.Pointer(&wr))); ok == 0 {
+		return fullscreenInfo{}, true
+	}
+	mon, _, _ := monitorFromWindow.Call(fg, 0)
+	var info struct {
+		size         uint32
+		bounds, work winRect
+		flags        uint32
+	}
+	info.size = uint32(unsafe.Sizeof(info))
+	if ok, _, _ := getMonitorInfoW.Call(mon, uintptr(unsafe.Pointer(&info))); ok == 0 {
+		return fullscreenInfo{}, true
+	}
 	var state uint32
 	hr, _, _ := shQueryUserNotification.Call(uintptr(unsafe.Pointer(&state)))
 	exclusive := hr == 0 && state == qunsRunningD3DFullscreen
-
-	var wr winRect
-	if ok, _, _ := getWindowRect.Call(fg, uintptr(unsafe.Pointer(&wr))); ok == 0 {
-		return fullscreenInfo{Monitor: primary}
+	zoomed, _, _ := isZoomed.Call(fg)
+	if !exclusive && !fullscreenBounds(wr, info.bounds, info.work, zoomed != 0) {
+		return fullscreenInfo{}, false
 	}
-	dpi, _, _ := getDPI.Call(fg)
-	if dpi == 0 {
-		dpi = 96
-	}
-	scale := float64(dpi) / 96.0
-	disp, _ := matchDisplayForRect(wr, scale)
-	if disp.ScaleFactor > 0 {
-		scale = disp.ScaleFactor
-	}
-
-	covers := rectCoversBounds(wr, disp.Bounds, scale)
-	if !covers && !exclusive {
-		return fullscreenInfo{Monitor: disp}
-	}
-	// Extra check: avoid treating a normal windowed app that merely touches edges as fullscreen.
-	if !exclusive {
-		const gwlStyle = ^uintptr(15) // -16
-		style, _, _ := getWindowLongPtrW.Call(fg, gwlStyle)
-		if (style&wsCaption) == wsCaption && (style&wsThick) == wsThick {
-			// Window still has a caption + sizing border: check strictly against full Bounds (past taskbar).
-			if disp.Bounds.Height <= disp.WorkArea.Height {
-				return fullscreenInfo{Monitor: disp}
-			}
+	exe := processExeName(pid)
+	if cls == "Windows.UI.Core.CoreWindow" {
+		switch exe {
+		case "shellexperiencehost.exe", "startmenuexperiencehost.exe", "searchhost.exe", "searchapp.exe":
+			return fullscreenInfo{}, true
 		}
 	}
-	return fullscreenInfo{
-		Active:    true,
-		Exclusive: exclusive,
-		HWND:      fg,
-		PID:       pid,
-		ExeName:   exe,
-		Monitor:   disp,
+	if isIgnoredExe(exe, ignoreList) {
+		return fullscreenInfo{}, false
 	}
+	for _, d := range mygo.Screen.Displays() {
+		if d.ID == int64(mon) {
+			return fullscreenInfo{Active: true, Exclusive: exclusive, HWND: fg, PID: pid, ExeName: exe, Monitor: d}, false
+		}
+	}
+	return fullscreenInfo{}, true
 }
 
 func readTaskbarExplorerFlags() (widgetsOn, centered bool) {
@@ -242,13 +212,20 @@ func readTaskbarExplorerFlags() (widgetsOn, centered bool) {
 
 func detectTaskbarSlot(d mygo.Display, cfg config) taskbarSlot {
 	widgetsOn, centered := readTaskbarExplorerFlags()
+	return taskbarSlotFor(d, cfg, widgetsOn, centered)
+}
+
+func taskbarSlotFor(d mygo.Display, cfg config, widgetsOn, centered bool) taskbarSlot {
 	b := d.Bounds
 	wa := d.WorkArea
+	if b.Width < 160 || b.Height < 120 {
+		return taskbarSlot{}
+	}
 	tbTop := wa.Y + wa.Height
 	tbH := (b.Y + b.Height) - tbTop
 	if tbH < 24 || tbH > 120 {
 		// Fallback for auto-hidden or top/side taskbar.
-		if wa.Y > b.Y {
+		if wa.Y-b.Y >= 24 && wa.Y-b.Y <= 120 {
 			tbTop = b.Y
 			tbH = wa.Y - b.Y
 		} else {
@@ -260,58 +237,32 @@ func detectTaskbarSlot(d mygo.Display, cfg config) taskbarSlot {
 	if leftOff < 0 {
 		leftOff = 0
 	}
-	if !widgetsOn && cfg.TaskbarLeftOffset == 156 {
+	if !widgetsOn && centered && cfg.TaskbarLeftOffset == 156 {
 		leftOff = 12
 	}
 	maxW := int(cfg.TaskbarMaxWidth)
 	if maxW < 160 {
 		maxW = 160
 	}
-	avail := b.Width - leftOff - 12
-	if avail > maxW {
-		avail = maxW
-	}
-	if avail < 120 {
-		avail = max(120, b.Width-24)
-	}
+	leftOff = min(leftOff, max(0, b.Width-172))
+	avail := min(maxW, b.Width-leftOff-12)
+
 	return taskbarSlot{
-		X:              b.X + leftOff,
-		Y:              tbTop,
-		Width:          avail,
-		Height:         tbH,
-		TaskbarTop:     tbTop,
-		TaskbarH:       tbH,
-		WidgetsEnabled: widgetsOn,
-		CenteredIcons:  centered,
+		X:      b.X + leftOff,
+		Y:      tbTop,
+		Width:  avail,
+		Height: tbH,
+		Top:    tbTop == b.Y,
 	}
 }
 
 func isTransientSwitchWindow(cls string) bool {
 	switch cls {
-	case "", "TaskSwitcherWnd", "MultitaskingViewFrame", "ForegroundStaging",
-		"XamlExplorerHostIslandWindow", "TopLevelWindowForOverflowXamlIsland",
-		"Windows.UI.Core.CoreWindow":
+	case "", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "TaskSwitcherWnd", "MultitaskingViewFrame", "ForegroundStaging",
+		"XamlExplorerHostIslandWindow", "TopLevelWindowForOverflowXamlIsland":
 		return true
 	}
 	return false
-}
-
-func detectFullscreenChecked(ownHWNDs []uintptr, ignoreList string) (fullscreenInfo, bool) {
-	primary := mygo.Screen.PrimaryDisplay()
-	fg, _, _ := getForegroundWindow.Call()
-	if fg == 0 {
-		return fullscreenInfo{Monitor: primary}, true
-	}
-	for _, own := range ownHWNDs {
-		if own != 0 && fg == own {
-			return fullscreenInfo{Monitor: primary}, true
-		}
-	}
-	cls := windowClassName(fg)
-	if isTransientSwitchWindow(cls) {
-		return fullscreenInfo{Monitor: primary}, true
-	}
-	return detectFullscreen(ownHWNDs, ignoreList), false
 }
 
 func isWindowCoveredBy(hwnd, target uintptr) bool {

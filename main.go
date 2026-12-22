@@ -31,12 +31,11 @@ type app struct {
 	agentIcons        map[string]*ui.Bitmap
 	agentRects        []ui.Rect
 	agentRegions      []mygo.Rectangle
-	agentRadii        []float32
 	agentHits         []agentActionHit
 	fpsRect           ui.Rect
 	fpsRegion         mygo.Rectangle
-	fpsRadius         float32
-	fpsWasVisible     bool
+	taskbar           taskbarSlot
+	pendingTaskbar    taskbarSlot
 	stackOpen         bool
 	stackActive       bool
 	stackBounds       ui.Rect
@@ -61,7 +60,6 @@ type app struct {
 	stopHarness       context.CancelFunc
 	stopOutside       context.CancelFunc
 	dshOpen           bool
-	regionRadius      float32
 	draft             *draft
 	drag              *dragState
 
@@ -247,7 +245,6 @@ func (a *app) syncFPSState() {
 	}
 	cfg := a.layout()
 	if !shouldShowFPS(cfg, a.fsInfo.Active) {
-		a.fps.reset()
 		a.fpsSnap = fpsSnapshot{}
 	}
 	if a.env != nil {
@@ -262,8 +259,11 @@ func (a *app) startEnvMonitor() {
 }
 func (a *app) place() {
 	cfg := a.layout()
+	a.updateTaskbarHook()
+	if !a.isTaskbarModeNow(cfg) {
+		a.taskbar, a.pendingTaskbar = taskbarSlot{}, taskbarSlot{}
+	}
 	if a.fsInfo.Active && cfg.FullscreenCustomEnabled {
-		hookTaskbarMode.Store(false)
 		b := a.fsInfo.Monitor.Bounds
 		if b.Width <= 0 {
 			b = mygo.Screen.PrimaryDisplay().Bounds
@@ -276,7 +276,8 @@ func (a *app) place() {
 		a.win.SetPosition(x, y)
 		return
 	}
-	b := mygo.Screen.PrimaryDisplay().WorkArea
+	primary := mygo.Screen.PrimaryDisplay()
+	b := primary.WorkArea
 	x, y := b.X+(b.Width-width)/2, b.Y
 	switch cfg.Placement {
 	case placements[1]:
@@ -285,14 +286,8 @@ func (a *app) place() {
 		x = b.X + b.Width - width
 	case placements[3]:
 		y += b.Height - height
-	case placements[5]: // 系统底栏: align bottom of overlay window with bottom of taskbar inside red box
-		slot := detectTaskbarSlot(mygo.Screen.PrimaryDisplay(), cfg)
-		x = slot.X - 6
-		y = slot.Y + slot.Height - height
-		a.win.SetPosition(x, y)
-		hookTargetHWND.Store(a.win.NativeHandle())
-		hookTaskbarMode.Store(true)
-		raiseWindowTopMost(a.win.NativeHandle())
+	case placements[5]:
+		a.placeTaskbar(detectTaskbarSlot(primary, cfg))
 		return
 	case placements[4]:
 		for _, screen := range mygo.Screen.Displays() {
@@ -308,8 +303,57 @@ func (a *app) place() {
 		}
 	}
 	a.win.SetPosition(x, y)
-	hookTaskbarMode.Store(false)
 }
+
+func (a *app) updateTaskbarHook() {
+	cfg := a.layout()
+	hookTaskbarMode.Store(a.isTaskbarModeNow(cfg) && cfg.FullscreenKeepOnTop && !a.fsInfo.Exclusive)
+}
+
+func (a *app) placeTaskbar(slot taskbarSlot) {
+	if slot.Width <= 0 || slot.Height <= 0 {
+		return
+	}
+	a.taskbar, a.pendingTaskbar = slot, taskbarSlot{}
+	x, y := slot.position()
+	if cx, cy := a.win.Position(); cx != x || cy != y {
+		a.win.SetPosition(x, y)
+	}
+	if hookTaskbarMode.Load() {
+		ensureTopmostAboveTaskbar(a.win.NativeHandle())
+	}
+}
+
+// Ignore transient work areas while Explorer restarts or a display changes.
+func (a *app) checkTaskbar() {
+	cfg := a.layout()
+	if !a.isTaskbarModeNow(cfg) {
+		return
+	}
+	slot := detectTaskbarSlot(mygo.Screen.PrimaryDisplay(), cfg)
+	if slot != a.pendingTaskbar {
+		a.pendingTaskbar = slot
+		return
+	}
+	if slot.Width <= 0 {
+		return
+	}
+	x, y := slot.position()
+	cx, cy := a.win.Position()
+	if slot != a.taskbar || math.Abs(float64(cx-x)) > 1 || math.Abs(float64(cy-y)) > 1 {
+		a.placeTaskbar(slot)
+		a.win.Invalidate()
+	}
+}
+
+func (slot taskbarSlot) position() (int, int) {
+	y := slot.Y
+	if !slot.Top {
+		y += slot.Height - height
+	}
+	return slot.X - 6, y
+}
+
 func (a *app) lookup(refresh bool) {
 	if a.cancel != nil {
 		a.cancel()
@@ -350,10 +394,13 @@ func (a *app) receive(t track, status string) {
 		if time.Now().Before(a.optimisticUntil) && t.playing == a.optimisticPlaying {
 			a.optimisticUntil = time.Time{}
 		}
-		if old.playing && !t.playing && a.cfg.PauseCollapse && time.Since(a.lastAction) > 2*time.Second {
-			a.setExpanded(false, a.openSource)
+		if a.expanded && old.playing && !t.playing && a.cfg.PauseCollapse && time.Since(a.lastAction) > 2*time.Second {
+			a.setExpanded(false, "")
 		}
 		a.track = t
+		if a.expanded && !a.showMedia() {
+			a.setExpanded(false, "")
+		}
 		hasMediaChanged := (t.title == "") != (old.title == "")
 		if changed || old.art != t.art || hasMediaChanged {
 			a.cover = a.logo
@@ -376,9 +423,6 @@ func (a *app) receive(t track, status string) {
 		if status != "" {
 			a.message = status
 			a.expires = time.Now().Add(2 * time.Second)
-		}
-		if a.cfg.IdleCollapse && (a.expanded || a.openSource != "") && !a.lastAction.IsZero() && time.Since(a.lastAction).Seconds() > a.cfg.IdleSeconds && !a.seeking {
-			a.setExpanded(false, "")
 		}
 	})
 }
@@ -496,11 +540,20 @@ func main() {
 	a.cover = a.logo
 	a.loadAgentIcons()
 	mygo.App.WhenReady(func() {
-		a.win = mygo.NewWindow(mygo.WindowOptions{Title: appName, Width: width, Height: height, Hidden: true, Frameless: true, Transparent: true, AlwaysOnTop: true, SkipTaskbar: true, DisableResize: true, Content: ui.View(a.island)})
+		a.win = mygo.NewWindow(mygo.WindowOptions{
+			Title: appName, Width: width, Height: height, Hidden: true,
+			Frameless: true, Transparent: true, DisableShadow: true,
+			AlwaysOnTop: true, SkipTaskbar: true, DisableResize: true,
+			Content: ui.View(a.island),
+		})
 		if a.win.NativeHandle() == 0 || a.win.Page() != nil {
 			log.Fatal("expected native HWND without WebView")
 		}
+		a.prepare()
 		if *check {
+			if a.win.HasShadow() || !islandFrameDisabled(a.win.NativeHandle()) {
+				log.Fatal("unexpected native frame on transparent island")
+			}
 			go func() {
 				t, ok := checkMedia()
 				if !ok {
@@ -520,10 +573,16 @@ func main() {
 				a.win.Update(a.openSettings)
 			}
 		}()
-		a.prepare()
+		a.win.SetInputRegion([]mygo.Rectangle{})
 		a.place()
-		a.win.ShowInactive()
-		a.region = mygo.Rectangle{}
+		a.hidden = true
+		a.visibility()
+		mygo.Screen.OnDisplaysChanged(func() {
+			if !a.isTaskbarModeNow(a.layout()) {
+				a.place()
+			}
+			a.win.Invalidate()
+		})
 		a.win.Invalidate()
 		if e := a.tray(); e != nil {
 			a.loadErr = e

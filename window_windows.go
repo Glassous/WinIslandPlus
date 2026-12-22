@@ -1,10 +1,10 @@
 package main
 
 import (
+	"unsafe"
+
 	"github.com/egoist/mygo"
 	"golang.org/x/sys/windows"
-	"math"
-	"unsafe"
 )
 
 var (
@@ -13,13 +13,9 @@ var (
 	getDPI           = user32.NewProc("GetDpiForWindow")
 	getStyle         = user32.NewProc("GetWindowLongPtrW")
 	setStyle         = user32.NewProc("SetWindowLongPtrW")
-	setRegion        = user32.NewProc("SetWindowRgn")
 	getWindowRect    = user32.NewProc("GetWindowRect")
 	getCursorPos     = user32.NewProc("GetCursorPos")
 	getAsyncKeyState = user32.NewProc("GetAsyncKeyState")
-	makeRegion       = gdi32.NewProc("CreateRoundRectRgn")
-	combine          = gdi32.NewProc("CombineRgn")
-	freeRegion       = gdi32.NewProc("DeleteObject")
 )
 
 type winRect struct {
@@ -62,59 +58,32 @@ func cursorOutsideRects(hwnd uintptr, rects []mygo.Rectangle) bool {
 	return true
 }
 
+const (
+	gwlStyle = ^uintptr(15)
+	wsPopup  = 0x80000000
+	// WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
+	islandFrameStyles = 0x00CF0000
+)
+
 func (a *app) prepare() {
 	h := a.win.NativeHandle()
+	// A frameless native surface still has caption styles. On a tool window
+	// DWM can paint a close button and shadow over otherwise transparent pixels.
+	base, _, _ := getStyle.Call(h, gwlStyle)
+	setStyle.Call(h, gwlStyle, (base&^islandFrameStyles)|wsPopup)
 	const exstyle = ^uintptr(19)
 	style, _, _ := getStyle.Call(h, exstyle)
 	// WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW keeps overlay out of Alt+Tab and aligned with Shell_TrayWnd band semantics.
 	setStyle.Call(h, exstyle, style|0x08000000|0x00000080)
-	none := uint32(0xfffffffe)
-	windows.DwmSetWindowAttribute(windows.HWND(h), 34, unsafe.Pointer(&none), 4)
+	disabled := uint32(1) // DWMNCRP_DISABLED
+	windows.DwmSetWindowAttribute(windows.HWND(h), windows.DWMWA_NCRENDERING_POLICY, unsafe.Pointer(&disabled), 4)
+	const swpFrameChanged, swpNoZOrder = 0x0020, 0x0004
+	setWindowPos.Call(h, 0, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoZOrder|swpNoAct|swpFrameChanged)
 }
 
-// A shaped HWND excludes the desktop around the island even during a fast
-// pointer jump. Windows owns the region only after SetWindowRgn succeeds.
-func (a *app) shape() {
-	h := a.win.NativeHandle()
-	dpi, _, _ := getDPI.Call(h)
-	if dpi == 0 {
-		dpi = 96
-	}
-	px := func(v int) uintptr { return uintptr(math.Round(float64(v) * float64(dpi) / 96)) }
-	makeRound := func(r mygo.Rectangle, rad float32) uintptr {
-		if r.Width <= 0 || r.Height <= 0 {
-			return 0
-		}
-		diameter := px(int(math.Round(float64(min(float32(r.Height), rad*2)))))
-		region, _, _ := makeRegion.Call(px(r.X), px(r.Y), px(r.X+r.Width)+1, px(r.Y+r.Height)+1, diameter, diameter)
-		return region
-	}
-	var region uintptr
-	addShape := func(r mygo.Rectangle, rad float32) {
-		part := makeRound(r, rad)
-		if part == 0 {
-			return
-		}
-		if region == 0 {
-			region = part
-		} else {
-			combine.Call(region, region, part, 2) // RGN_OR
-			freeRegion.Call(part)
-		}
-	}
-	addShape(a.region, a.regionRadius)
-	addShape(a.fpsRegion, a.fpsRadius)
-	for i := range a.agentRegions {
-		var rad float32
-		if i < len(a.agentRadii) {
-			rad = a.agentRadii[i]
-		}
-		addShape(a.agentRegions[i], rad)
-	}
-	if region != 0 {
-		// bRedraw = 0 avoids synchronous GDI erase flicker on D2D/DirectComposition overlays.
-		if ok, _, _ := setRegion.Call(h, region, 0); ok == 0 {
-			freeRegion.Call(region)
-		}
-	}
+func islandFrameDisabled(h uintptr) bool {
+	style, _, _ := getStyle.Call(h, gwlStyle)
+	var enabled uint32
+	err := windows.DwmGetWindowAttribute(windows.HWND(h), windows.DWMWA_NCRENDERING_ENABLED, unsafe.Pointer(&enabled), 4)
+	return style&islandFrameStyles == 0 && style&wsPopup != 0 && err == nil && enabled == 0
 }

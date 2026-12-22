@@ -121,7 +121,7 @@ func (a *app) input(box ui.Element) {
 		a.seeking = pressed
 		return
 	}
-	if a.dragIsland(pressed, inside || onAgent) {
+	if a.dragIsland(pressed, inside || onAgent || (over && a.fpsRect.W > 0 && a.fpsRect.Contains(px, py))) {
 		return
 	}
 	if clicked && hitAction != nil {
@@ -314,18 +314,7 @@ func (a *app) island(c *ui.Context) {
 	for i, s := range sources {
 		agentWidths[i] = measureAgentPillWidthCfg(cfg, effectiveMode, s, a.agentIcon(s.Source) != nil, measureCtx)
 	}
-	fpsPillW := float32(0)
-	fpsLabel := ""
-	fpsWant := shouldShowFPS(cfg, a.fsInfo.Active) && (a.fpsSnap.Active || cfg.FPSMode == fpsModes[2])
-	if fpsWant {
-		if a.fpsSnap.Active {
-			fpsLabel = formatFPSLabel(a.fpsSnap, cfg.FPSFormat)
-		} else {
-			fpsLabel = "-- FPS"
-		}
-		// Fixed width per format so changing digits never shifts the pill row or triggers SetWindowRgn.
-		fpsPillW = fixedFPSPillWidth(cfg.FPSFormat)
-	}
+	fpsPillW, fpsLabel := fpsPill(cfg, a.fsInfo.Active, a.fpsSnap)
 	tgt := a.computeTargetsMultiFull(cfg, base, lyricPillW, a.expanded, a.openSource, sources, agentWidths, fpsPillW)
 	a.stackActive = tgt.stacked
 	a.stackBounds = tgt.stackBounds
@@ -404,27 +393,16 @@ func (a *app) island(c *ui.Context) {
 		c.After(time.Second / 60)
 	}
 
-	// Keep FPS pill rock-solid in always-on mode: snap position when appearing instead of sliding in from 0,
-	// and never animate it away when switching windows.
-	var fpsRect ui.Rect
-	if tgt.fps.W > 0 {
-		if !a.fpsWasVisible || cfg.FPSMode == fpsModes[2] {
-			fpsRect = tgt.fps
-		} else {
-			fx := box.Animate("fx", tgt.fps.X, morphDur)
-			fy := box.Animate("fy", tgt.fps.Y, morphDur)
-			fw := box.Animate("fw", tgt.fps.W, morphDur)
-			fh := box.Animate("fh", tgt.fps.H, morphDur)
-			fpsRect = rect(fx, fy, fw, fh)
-		}
-		a.fpsWasVisible = true
-	} else {
-		a.fpsWasVisible = false
+	// Move with the rest of the row, never animate size or visibility.
+	fpsRect := tgt.fps
+	if fpsRect.W > 0 {
+		fpsRect.X = box.Animate("fx", tgt.fps.X, morphDur)
+		fpsRect.Y = box.Animate("fy", tgt.fps.Y, morphDur)
 	}
 
 	mediaRect := rect(mx, my, mw, mh)
 	rad := min(mediaRect.H/2, mr)
-	a.applyShapes(mediaRect, mr, agentRects, agentRads, fpsRect)
+	a.applyShapes(mediaRect, agentRects, fpsRect)
 
 	hasMsg := now.Before(a.expires)
 	lyric := v.Text
@@ -488,7 +466,7 @@ func (a *app) island(c *ui.Context) {
 			}
 		} else {
 			for i, s := range sources {
-				if h := a.drawAgent(p, s, agentRects[i], agentRads[i], agentMorphs[i], effectiveMode); len(h) > 0 {
+				if h := a.drawAgent(p, s, agentRects[i], agentRads[i], agentMorphs[i], agentWidths[i], effectiveMode); len(h) > 0 {
 					allHits = append(allHits, h...)
 				}
 			}
@@ -497,11 +475,13 @@ func (a *app) island(c *ui.Context) {
 		if fpsRect.W > 8 && fpsRect.H > 8 && fpsLabel != "" {
 			fRad := fpsRect.H / 2
 			p.Fill(fpsRect, a.islandSurfaceColor(cfg), fRad)
-			if cfg.Placement == placements[5] && cfg.TaskbarBgMatch {
+			if a.isTaskbarModeNow(cfg) && cfg.TaskbarBgMatch {
 				p.Stroke(fpsRect, white.Alpha(0.11), fRad, 1)
 			}
 			fc := mint
-			if float64(a.fpsSnap.Value) < cfg.FPSWarnLow {
+			if !a.fpsSnap.Active {
+				fc = dim
+			} else if float64(a.fpsSnap.Value) < cfg.FPSWarnLow {
 				fc = ui.Hex("#ff7a7a")
 			} else if float64(a.fpsSnap.Value) < cfg.FPSWarnMid {
 				fc = ui.Hex("#ffbf70")
@@ -518,7 +498,7 @@ func (a *app) island(c *ui.Context) {
 		baseMix := max(pal.artMix*0.45*glowScale, eff*0.92)
 		surf := a.islandSurfaceColor(cfg)
 		p.Fill(mediaRect, surf.MixOklab(pal.cardBase.Alpha(float32(surf.A)/255), baseMix), rad)
-		if cfg.Placement == placements[5] && cfg.TaskbarBgMatch && mm < 0.35 {
+		if a.isTaskbarModeNow(cfg) && cfg.TaskbarBgMatch && mm < 0.35 {
 			p.Stroke(mediaRect, white.Alpha(0.11), rad, 1)
 		}
 		p.Clip(mediaRect, rad, func() {

@@ -238,8 +238,26 @@ type sessionCandidate struct {
 	mtime time.Time
 }
 
+// Tolerate one empty directory scan during log rotation. Never delay a
+// nonempty replacement list, or extend the grace period on repeated misses.
+type sessionScan []sessionCandidate
+
+func (s *sessionScan) observe(next []sessionCandidate) []sessionCandidate {
+	prev := *s
+	*s = next
+	if len(next) == 0 {
+		return prev
+	}
+	return next
+}
+
 func sortAndCapCandidates(list []sessionCandidate, limit int) []sessionCandidate {
-	sort.Slice(list, func(i, j int) bool { return list[i].mtime.After(list[j].mtime) })
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].mtime.Equal(list[j].mtime) {
+			return list[i].path < list[j].path
+		}
+		return list[i].mtime.After(list[j].mtime)
+	})
 	if limit > 0 && len(list) > limit {
 		list = list[:limit]
 	}
@@ -314,6 +332,9 @@ func summarizeSessions(list []harness, maxActiveAge time.Duration, now time.Time
 		if ri != rj {
 			return ri > rj
 		}
+		if items[i].UpdatedAtMs == items[j].UpdatedAtMs {
+			return items[i].SessionID < items[j].SessionID
+		}
 		return items[i].UpdatedAtMs > items[j].UpdatedAtMs
 	})
 	for _, h := range items {
@@ -367,7 +388,7 @@ func selectPrimaryHarness(list []harness, preferredID string, now time.Time) har
 	best := list[0]
 	for _, h := range list[1:] {
 		rb, rh := stageRank(best.Stage), stageRank(h.Stage)
-		if rh > rb || (rh == rb && h.UpdatedAtMs > best.UpdatedAtMs) {
+		if rh > rb || (rh == rb && (h.UpdatedAtMs > best.UpdatedAtMs || (h.UpdatedAtMs == best.UpdatedAtMs && h.SessionID < best.SessionID))) {
 			best = h
 		}
 	}
