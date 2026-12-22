@@ -33,6 +33,18 @@ type app struct {
 	agentRegions      []mygo.Rectangle
 	agentRadii        []float32
 	agentHits         []agentActionHit
+	fpsRect           ui.Rect
+	fpsRegion         mygo.Rectangle
+	fpsRadius         float32
+	fpsWasVisible     bool
+	stackOpen         bool
+	stackActive       bool
+	stackBounds       ui.Rect
+	fsInfo            fullscreenInfo
+	fps               *fpsMonitor
+	fpsSnap           fpsSnapshot
+	env               *envMonitor
+	lastClickThrough  bool
 	hoverHit          string
 	sessionsMenuOpen  string
 	prefMu            sync.Mutex
@@ -133,6 +145,9 @@ func (a *app) setExpanded(mediaOpen bool, openSource string) {
 	a.expanded = mediaOpen
 	a.openSource = openSource
 	a.dshOpen = openSource != ""
+	if !nowOpen {
+		a.stackOpen = false
+	}
 	if nowOpen && !wasOpen {
 		a.lastAction = time.Now()
 		a.startOutsideWatch()
@@ -173,11 +188,11 @@ func (a *app) startOutsideWatch() {
 					continue
 				}
 				a.win.Update(func() {
-					if ctx.Err() != nil || (!a.expanded && a.openSource == "") || a.seeking || a.drag != nil {
+					if ctx.Err() != nil || (!a.expanded && a.openSource == "" && !a.stackOpen) || a.seeking || a.drag != nil {
 						return
 					}
-					rects := make([]mygo.Rectangle, 0, 1+len(a.agentRegions))
-					rects = append(rects, a.region)
+					rects := make([]mygo.Rectangle, 0, 2+len(a.agentRegions))
+					rects = append(rects, a.region, a.fpsRegion)
 					rects = append(rects, a.agentRegions...)
 					if cursorOutsideRects(a.win.NativeHandle(), rects) {
 						a.setExpanded(false, "")
@@ -203,7 +218,7 @@ func (a *app) layout() config {
 	return a.cfg
 }
 func (a *app) visibility() {
-	hidden := !a.showMedia() && len(a.sources) == 0 && a.dsh == nil
+	hidden := !a.showMedia() && len(a.sources) == 0 && a.dsh == nil && !shouldShowFPS(a.layout(), a.fsInfo.Active)
 	if hidden == a.hidden {
 		return
 	}
@@ -214,8 +229,53 @@ func (a *app) visibility() {
 		a.win.ShowInactive()
 	}
 }
+func (a *app) updateClickThrough() {
+	if a.win == nil {
+		return
+	}
+	cfg := a.layout()
+	want := a.draft == nil && a.fsInfo.Active && cfg.FullscreenClickThrough
+	if want == a.lastClickThrough {
+		return
+	}
+	a.lastClickThrough = want
+	a.win.SetIgnoreMouseEvents(want)
+}
+func (a *app) syncFPSState() {
+	if a.fps == nil {
+		return
+	}
+	cfg := a.layout()
+	if !shouldShowFPS(cfg, a.fsInfo.Active) {
+		a.fps.reset()
+		a.fpsSnap = fpsSnapshot{}
+	}
+	if a.env != nil {
+		a.env.wake()
+	}
+}
+func (a *app) startEnvMonitor() {
+	if a.env == nil {
+		a.env = newEnvMonitor(a)
+	}
+	a.env.start()
+}
 func (a *app) place() {
 	cfg := a.layout()
+	if a.fsInfo.Active && cfg.FullscreenCustomEnabled {
+		hookTaskbarMode.Store(false)
+		b := a.fsInfo.Monitor.Bounds
+		if b.Width <= 0 {
+			b = mygo.Screen.PrimaryDisplay().Bounds
+		}
+		x := b.X + int(cfg.FullscreenAnchorX*float64(b.Width)) - width/2
+		y := b.Y + int(cfg.FullscreenAnchorY*float64(b.Height)) - 28
+		if cfg.FullscreenAnchorY > 0.5 {
+			y -= height - 56
+		}
+		a.win.SetPosition(x, y)
+		return
+	}
 	b := mygo.Screen.PrimaryDisplay().WorkArea
 	x, y := b.X+(b.Width-width)/2, b.Y
 	switch cfg.Placement {
@@ -225,6 +285,15 @@ func (a *app) place() {
 		x = b.X + b.Width - width
 	case placements[3]:
 		y += b.Height - height
+	case placements[5]: // 系统底栏: align bottom of overlay window with bottom of taskbar inside red box
+		slot := detectTaskbarSlot(mygo.Screen.PrimaryDisplay(), cfg)
+		x = slot.X - 6
+		y = slot.Y + slot.Height - height
+		a.win.SetPosition(x, y)
+		hookTargetHWND.Store(a.win.NativeHandle())
+		hookTaskbarMode.Store(true)
+		raiseWindowTopMost(a.win.NativeHandle())
+		return
 	case placements[4]:
 		for _, screen := range mygo.Screen.Displays() {
 			if screen.ID == cfg.Monitor {
@@ -239,6 +308,7 @@ func (a *app) place() {
 		}
 	}
 	a.win.SetPosition(x, y)
+	hookTaskbarMode.Store(false)
 }
 func (a *app) lookup(refresh bool) {
 	if a.cancel != nil {
@@ -373,6 +443,7 @@ func main() {
 		preferredSessions: make(map[string]string),
 		alerts:            newAlertEngine(),
 		stats:             newStatsTracker(),
+		fps:               newFPSMonitor(),
 	}
 	a.bridge = newHookBridge(
 		func() time.Duration {
@@ -462,6 +533,7 @@ func main() {
 			_ = a.bridge.start()
 		}
 		a.monitorHarness()
+		a.startEnvMonitor()
 		if *prefs {
 			a.openSettings()
 		}

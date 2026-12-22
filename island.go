@@ -56,15 +56,20 @@ func (a *app) input(box ui.Element) {
 	px, py, over := box.PointerPosition()
 	inside := over && a.frame.W > 0 && a.frame.Contains(px, py)
 	hitAgent := ""
+	hitStack := false
 	if over {
-		for i, r := range a.agentRects {
-			if i < len(a.sources) && a.sources[i] != nil && r.W > 0 && r.Contains(px, py) {
-				hitAgent = a.sources[i].Source
-				break
+		if a.stackActive && a.stackBounds.W > 0 && a.stackBounds.Contains(px, py) {
+			hitStack = true
+		} else {
+			for i, r := range a.agentRects {
+				if i < len(a.sources) && a.sources[i] != nil && r.W > 0 && r.Contains(px, py) {
+					hitAgent = a.sources[i].Source
+					break
+				}
 			}
 		}
 	}
-	onAgent := hitAgent != ""
+	onAgent := hitAgent != "" || hitStack
 	x := px - a.frame.X
 	y := py - a.frame.Y
 	pressed, clicked, right := box.Pressed(), box.Clicked(), box.RightClicked()
@@ -121,6 +126,13 @@ func (a *app) input(box ui.Element) {
 	}
 	if clicked && hitAction != nil {
 		a.handleAgentAction(*hitAction)
+		return
+	}
+	if clicked && hitStack {
+		a.stackOpen = true
+		a.lastAction = time.Now()
+		a.startOutsideWatch()
+		a.win.Invalidate()
 		return
 	}
 	if clicked && onAgent {
@@ -287,15 +299,36 @@ func (a *app) island(c *ui.Context) {
 	}
 
 	sources := a.sources
+	effectiveMode := cfg.AgentMode
+	if cfg.AgentMode == agentModes[5] {
+		effectiveMode = cfg.StackExpandMode
+		if effectiveMode == "" {
+			effectiveMode = agentModes[0]
+		}
+	}
 	agentWidths := make([]float32, len(sources))
 	measureCtx := func(s string, sz float32) float32 {
 		w, _ := c.MeasureText(8192, ui.Span{Text: s, Size: sz})
 		return w
 	}
 	for i, s := range sources {
-		agentWidths[i] = measureAgentPillWidth(cfg.AgentMode, s, a.agentIcon(s.Source) != nil, measureCtx)
+		agentWidths[i] = measureAgentPillWidthCfg(cfg, effectiveMode, s, a.agentIcon(s.Source) != nil, measureCtx)
 	}
-	tgt := a.computeTargetsMultiSized(cfg, base, lyricPillW, a.expanded, a.openSource, sources, agentWidths)
+	fpsPillW := float32(0)
+	fpsLabel := ""
+	fpsWant := shouldShowFPS(cfg, a.fsInfo.Active) && (a.fpsSnap.Active || cfg.FPSMode == fpsModes[2])
+	if fpsWant {
+		if a.fpsSnap.Active {
+			fpsLabel = formatFPSLabel(a.fpsSnap, cfg.FPSFormat)
+		} else {
+			fpsLabel = "-- FPS"
+		}
+		// Fixed width per format so changing digits never shifts the pill row or triggers SetWindowRgn.
+		fpsPillW = fixedFPSPillWidth(cfg.FPSFormat)
+	}
+	tgt := a.computeTargetsMultiFull(cfg, base, lyricPillW, a.expanded, a.openSource, sources, agentWidths, fpsPillW)
+	a.stackActive = tgt.stacked
+	a.stackBounds = tgt.stackBounds
 	const morphDur = 260 * time.Millisecond
 
 	mx := box.Animate("mx", tgt.media.X, morphDur)
@@ -371,9 +404,27 @@ func (a *app) island(c *ui.Context) {
 		c.After(time.Second / 60)
 	}
 
+	// Keep FPS pill rock-solid in always-on mode: snap position when appearing instead of sliding in from 0,
+	// and never animate it away when switching windows.
+	var fpsRect ui.Rect
+	if tgt.fps.W > 0 {
+		if !a.fpsWasVisible || cfg.FPSMode == fpsModes[2] {
+			fpsRect = tgt.fps
+		} else {
+			fx := box.Animate("fx", tgt.fps.X, morphDur)
+			fy := box.Animate("fy", tgt.fps.Y, morphDur)
+			fw := box.Animate("fw", tgt.fps.W, morphDur)
+			fh := box.Animate("fh", tgt.fps.H, morphDur)
+			fpsRect = rect(fx, fy, fw, fh)
+		}
+		a.fpsWasVisible = true
+	} else {
+		a.fpsWasVisible = false
+	}
+
 	mediaRect := rect(mx, my, mw, mh)
 	rad := min(mediaRect.H/2, mr)
-	a.applyShapes(mediaRect, mr, agentRects, agentRads)
+	a.applyShapes(mediaRect, mr, agentRects, agentRads, fpsRect)
 
 	hasMsg := now.Before(a.expires)
 	lyric := v.Text
@@ -393,26 +444,83 @@ func (a *app) island(c *ui.Context) {
 		}
 	}
 	cardAlpha := max(0, min(1, (mm-0.35)/0.45))
-	hasTwoLine := mm > 0.35 && nextVerse.At > lyricVerse.At && lyricVerse.Text != "" && !hasMsg
-	eff := pal.artMix * clamp32((mm-0.04)/0.60, 0, 1)
+	hasTwoLine := cfg.TwoLineLyrics && mm > 0.35 && nextVerse.At > lyricVerse.At && lyricVerse.Text != "" && !hasMsg
+	glowScale := float32(0)
+	if cfg.AmbientGlow {
+		glowScale = clamp32(float32(cfg.GlowIntensity), 0.2, 1.0)
+	}
+	eff := pal.artMix * clamp32((mm-0.04)/0.60, 0, 1) * glowScale
 	energy := clamp32(playAnim, 0, 1)
 
 	box.Draw(func(p *ui.Painter, _ ui.Rect) {
 		var allHits []agentActionHit
-		for i, s := range sources {
-			if h := a.drawAgent(p, s, agentRects[i], agentRads[i], agentMorphs[i], cfg.AgentMode); len(h) > 0 {
-				allHits = append(allHits, h...)
+		if tgt.stacked {
+			anyAlert := false
+			alertCol := ui.Hex("#ffbf70")
+			pulse := float32(0.5 + 0.5*math.Sin(float64(now.UnixNano())/1e9*5.2))
+			for _, s := range sources {
+				if s == nil {
+					continue
+				}
+				var pend *pendingApproval
+				if a.bridge != nil {
+					pend = a.bridge.pendingFor(s.Source)
+				}
+				if pend != nil || ((s.Stage == "waiting" || s.Stage == "error" || s.Stage == "retrying") && (a.alerts == nil || !a.alerts.isDismissed(s))) {
+					anyAlert = true
+					alertCol = stageColor(s.Stage)
+					if s.Stage == "waiting" || pend != nil {
+						alertCol = ui.Hex("#ffbf70")
+						break
+					}
+				}
+			}
+			n := len(tgt.stackOrder)
+			for pos, idx := range tgt.stackOrder {
+				s := sources[idx]
+				depth := n - 1 - pos
+				isFront := pos == n-1
+				ov := 0
+				if isFront {
+					ov = tgt.stackOverflow
+				}
+				a.drawStackedCard(p, s, a.agentIcon(s.Source), agentRects[idx], agentRads[idx], depth, isFront, anyAlert, alertCol, ov, pulse, cfg)
+			}
+		} else {
+			for i, s := range sources {
+				if h := a.drawAgent(p, s, agentRects[i], agentRads[i], agentMorphs[i], effectiveMode); len(h) > 0 {
+					allHits = append(allHits, h...)
+				}
 			}
 		}
 		a.agentHits = allHits
+		if fpsRect.W > 8 && fpsRect.H > 8 && fpsLabel != "" {
+			fRad := fpsRect.H / 2
+			p.Fill(fpsRect, a.islandSurfaceColor(cfg), fRad)
+			if cfg.Placement == placements[5] && cfg.TaskbarBgMatch {
+				p.Stroke(fpsRect, white.Alpha(0.11), fRad, 1)
+			}
+			fc := mint
+			if float64(a.fpsSnap.Value) < cfg.FPSWarnLow {
+				fc = ui.Hex("#ff7a7a")
+			} else if float64(a.fpsSnap.Value) < cfg.FPSWarnMid {
+				fc = ui.Hex("#ffbf70")
+			}
+			lw := measure(p, fpsLabel, 11.5)
+			p.Text(fpsRect.X+(fpsRect.W-lw)/2, fpsRect.Y+(fpsRect.H-15)/2, fpsLabel, 11.5, fc)
+		}
 		if mediaRect.W <= 1 || mediaRect.H <= 1 {
 			return
 		}
 		if ((playing || playAnim > 0.01) && (a.expanded || cfg.Style == styles[1] || t.art == nil)) || fading || animGlow {
 			p.AnimationFrameRate(60)
 		}
-		baseMix := max(pal.artMix*0.45, eff*0.92)
-		p.Fill(mediaRect, black.MixOklab(pal.cardBase, baseMix), rad)
+		baseMix := max(pal.artMix*0.45*glowScale, eff*0.92)
+		surf := a.islandSurfaceColor(cfg)
+		p.Fill(mediaRect, surf.MixOklab(pal.cardBase.Alpha(float32(surf.A)/255), baseMix), rad)
+		if cfg.Placement == placements[5] && cfg.TaskbarBgMatch && mm < 0.35 {
+			p.Stroke(mediaRect, white.Alpha(0.11), rad, 1)
+		}
 		p.Clip(mediaRect, rad, func() {
 			if eff > 0.005 {
 				a.drawAmbientLight(p, mediaRect, pal, eff, energy, fadeT, fading)

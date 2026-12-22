@@ -1,9 +1,11 @@
 package main
 
 import (
+	"math"
+	"sort"
+
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
-	"math"
 )
 
 type dragState struct {
@@ -47,11 +49,17 @@ func (a *app) dragIsland(pressed, inside bool) bool {
 	}
 	return true
 }
+
 func boxRegion(r ui.Rect) mygo.Rectangle {
 	if r.W <= 0 {
 		return mygo.Rectangle{}
 	}
-	return mygo.Rectangle{X: int(r.X), Y: int(r.Y), Width: int(r.W + 1), Height: int(r.H + 1)}
+	return mygo.Rectangle{
+		X:      int(math.Round(float64(r.X))),
+		Y:      int(math.Round(float64(r.Y))),
+		Width:  int(math.Round(float64(r.W))) + 1,
+		Height: int(math.Round(float64(r.H))) + 1,
+	}
 }
 
 const (
@@ -65,23 +73,40 @@ const (
 )
 
 type islandTargets struct {
-	media       ui.Rect
-	mediaRad    float32
-	mediaMorph  float32
-	mediaCircle bool
-	agents      []ui.Rect
-	agentRads   []float32
-	agentMorphs []float32
+	media         ui.Rect
+	mediaRad      float32
+	mediaMorph    float32
+	mediaCircle   bool
+	agents        []ui.Rect
+	agentRads     []float32
+	agentMorphs   []float32
+	fps           ui.Rect
+	stacked       bool
+	stackOrder    []int // back-to-front draw order
+	stackOverflow int
+	stackBounds   ui.Rect
+	stackFrontIdx int
 }
 
 func isBottomAnchored(cfg config) bool {
-	if cfg.Placement == placements[3] {
+	if cfg.Placement == placements[3] || cfg.Placement == placements[5] {
 		return true
 	}
 	if cfg.Placement == placements[4] {
 		return cfg.AnchorY > 0.5
 	}
 	return false
+}
+
+func (a *app) isBottomAnchoredNow(cfg config) bool {
+	if a.fsInfo.Active && cfg.FullscreenCustomEnabled {
+		return cfg.FullscreenAnchorY > 0.5
+	}
+	return isBottomAnchored(cfg)
+}
+
+func (a *app) isTaskbarModeNow(cfg config) bool {
+	return cfg.Placement == placements[5] && !(a.fsInfo.Active && cfg.FullscreenCustomEnabled)
 }
 
 func anchorCenterX(cfg config, groupW float32) float32 {
@@ -91,6 +116,8 @@ func anchorCenterX(cfg config, groupW float32) float32 {
 		return 15 + groupW/2
 	case placements[2]:
 		return width - 15 - groupW/2
+	case placements[5]: // 系统底栏: left-aligned in the taskbar slot
+		return 6 + groupW/2
 	case placements[4]:
 		b := mygo.Screen.PrimaryDisplay().WorkArea
 		for _, screen := range mygo.Screen.Displays() {
@@ -109,22 +136,77 @@ func anchorCenterX(cfg config, groupW float32) float32 {
 	}
 }
 
+func (a *app) effectiveAnchorCenterX(cfg config, groupW float32) float32 {
+	if a.fsInfo.Active && cfg.FullscreenCustomEnabled {
+		b := a.fsInfo.Monitor.Bounds
+		if b.Width <= 0 {
+			b = mygo.Screen.PrimaryDisplay().Bounds
+		}
+		center := float32(width) / 2
+		offset := float32(cfg.FullscreenAnchorX*float64(b.Width)) - width/2
+		minX := max(0, float32(0)-offset)
+		maxX := min(width-groupW, float32(b.Width)-groupW-offset)
+		x := max(minX, min(maxX, center-groupW/2))
+		return x + groupW/2
+	}
+	return anchorCenterX(cfg, groupW)
+}
+
+func stackSortBackToFront(sources []*harness) []int {
+	order := make([]int, len(sources))
+	for i := range sources {
+		order[i] = i
+	}
+	sort.SliceStable(order, func(i, j int) bool {
+		hi, hj := sources[order[i]], sources[order[j]]
+		if hi == nil {
+			return true
+		}
+		if hj == nil {
+			return false
+		}
+		ri, rj := stageRank(hi.Stage), stageRank(hj.Stage)
+		if ri != rj {
+			return ri < rj // lower rank drawn first (behind)
+		}
+		return hi.UpdatedAtMs < hj.UpdatedAtMs
+	})
+	return order
+}
+
 func (a *app) computeTargetsMulti(cfg config, base, lyricPillW float32, expanded bool, openSource string, sources []*harness) islandTargets {
 	return a.computeTargetsMultiSized(cfg, base, lyricPillW, expanded, openSource, sources, nil)
 }
 
 func (a *app) computeTargetsMultiSized(cfg config, base, lyricPillW float32, expanded bool, openSource string, sources []*harness, agentWidths []float32) islandTargets {
+	return a.computeTargetsMultiFull(cfg, base, lyricPillW, expanded, openSource, sources, agentWidths, 0)
+}
+
+func (a *app) computeTargetsMultiFull(cfg config, base, lyricPillW float32, expanded bool, openSource string, sources []*harness, agentWidths []float32, fpsPillW float32) islandTargets {
 	pillH := base / 2
 	pillR := pillH / 2
-	bottom := isBottomAnchored(cfg)
+	gap := float32(cfg.PillGap)
+	if gap <= 0 {
+		gap = pillGap
+	}
+	bottom := a.isBottomAnchoredNow(cfg)
+	taskbarMode := a.isTaskbarModeNow(cfg)
 	hasMedia := a.showMedia()
 	nAgents := len(sources)
 	anyOpen := (expanded && hasMedia) || openSource != ""
 
+	bottomPad := edgeMargin
+	maxRowW := float32(width) - 2*edgeMargin
+	if taskbarMode {
+		slot := detectTaskbarSlot(mygo.Screen.PrimaryDisplay(), cfg)
+		bottomPad = max(2, float32(slot.TaskbarH-int(pillH))/2)
+		maxRowW = min(maxRowW, float32(max(120, slot.Width-8)))
+	}
+
 	pillY := edgeMargin
 	cardY := pillY + pillH + rowGap
 	if bottom {
-		pillY = height - pillH - edgeMargin
+		pillY = height - pillH - bottomPad
 		cardY = pillY - rowGap - cardHeight
 	}
 
@@ -133,95 +215,182 @@ func (a *app) computeTargetsMultiSized(cfg config, base, lyricPillW float32, exp
 		mediaPillW = lyricPillW
 	}
 
-	// Calculate collapsed pill widths for all active agents.
-	pillWidths := make([]float32, nAgents)
 	openIdx := -1
 	for i, s := range sources {
+		if openSource != "" && s != nil && s.Source == openSource {
+			openIdx = i
+			break
+		}
+	}
+
+	// Stacked mode is active when collapsed and >1 agent exists.
+	stacked := cfg.AgentMode == agentModes[5] && !a.stackOpen && openIdx == -1 && nAgents > 1
+	effectiveMode := cfg.AgentMode
+	if cfg.AgentMode == agentModes[5] {
+		effectiveMode = cfg.StackExpandMode
+		if effectiveMode == "" {
+			effectiveMode = agentModes[0]
+		}
+	}
+
+	// Calculate collapsed pill widths for all active agents.
+	pillWidths := make([]float32, nAgents)
+	for i, s := range sources {
+		if stacked {
+			pillWidths[i] = pillH
+			continue
+		}
 		var w float32
 		if i < len(agentWidths) && agentWidths[i] > 0 {
 			w = agentWidths[i]
 		} else {
-			w = agentPillWidth(cfg.AgentMode, s)
+			w = agentPillWidthCfg(cfg, effectiveMode, s)
 		}
 		pillWidths[i] = w
-		if openSource != "" && s != nil && s.Source == openSource {
-			openIdx = i
-		}
 	}
 
-	// Determine the pill-row items (all collapsed islands stay on the pill row).
-	mediaAsCircle := hasMedia && nAgents > 0 && cfg.AgentMode != agentModes[3]
+	// Keep full media pill when user opts in (KeepFullMediaPill) or in simple quota mode.
+	mediaAsCircle := hasMedia && nAgents > 0 && !cfg.KeepFullMediaPill && cfg.AgentMode != agentModes[3]
 	rowMediaW := mediaPillW
 	if mediaAsCircle {
 		rowMediaW = pillH
 	}
+
+	// Measure total pill-row width.
+	order := stackSortBackToFront(sources)
+	stackMax := int(cfg.StackMaxIcons)
+	if stackMax < 2 {
+		stackMax = 5
+	}
+	stackOverlap := float32(cfg.StackOverlap)
+	if stackOverlap < 10 {
+		stackOverlap = 14
+	}
+	stackVis := min(nAgents, stackMax)
+	stackOverflow := 0
+	stackW := float32(0)
+	if stacked {
+		stackOverflow = max(0, nAgents-stackVis)
+		stackW = pillH + stackOverlap*float32(max(0, stackVis-1))
+	}
+
 	pillRowAgentsW := float32(0)
 	pillRowCount := 0
-	for i := range sources {
-		if i == openIdx {
-			continue
+	if stacked {
+		pillRowAgentsW = stackW
+		pillRowCount = 1
+	} else {
+		for i := range sources {
+			if i == openIdx {
+				continue
+			}
+			pillRowAgentsW += pillWidths[i]
+			pillRowCount++
 		}
-		pillRowAgentsW += pillWidths[i]
-		pillRowCount++
+		if pillRowCount > 1 {
+			pillRowAgentsW += gap * float32(pillRowCount-1)
+		}
 	}
-	if pillRowCount > 1 {
-		pillRowAgentsW += pillGap * float32(pillRowCount-1)
-	}
+
 	pillRowW := pillRowAgentsW
 	if hasMedia && !expanded {
 		if pillRowW > 0 {
-			pillRowW += pillGap
+			pillRowW += gap
 		}
 		pillRowW += rowMediaW
 	}
+	if fpsPillW > 0 {
+		if pillRowW > 0 {
+			pillRowW += gap
+		}
+		pillRowW += fpsPillW
+	}
 
-	// Keep every source clickable when many agents are running. Reduce the
-	// least active pills first, preserving the original left-to-right order.
+	// Crowded row handling: shrink least active AI pills first down to 48px.
 	const iconWidth = 48
-	for pillRowW > width-2*edgeMargin {
-		idx := -1
-		for i, h := range sources {
-			if i == openIdx || pillWidths[i] <= iconWidth {
-				continue
+	if !stacked {
+		for pillRowW > maxRowW {
+			idx := -1
+			for i, h := range sources {
+				if i == openIdx || pillWidths[i] <= iconWidth {
+					continue
+				}
+				if idx < 0 || stageRank(h.Stage) < stageRank(sources[idx].Stage) ||
+					(stageRank(h.Stage) == stageRank(sources[idx].Stage) && h.UpdatedAtMs < sources[idx].UpdatedAtMs) {
+					idx = i
+				}
 			}
-			if idx < 0 || stageRank(h.Stage) < stageRank(sources[idx].Stage) ||
-				(stageRank(h.Stage) == stageRank(sources[idx].Stage) && h.UpdatedAtMs < sources[idx].UpdatedAtMs) {
-				idx = i
+			if idx < 0 {
+				break
 			}
+			pillRowW -= pillWidths[idx] - iconWidth
+			pillWidths[idx] = iconWidth
 		}
-		if idx < 0 {
-			break
-		}
-		pillRowW -= pillWidths[idx] - iconWidth
-		pillWidths[idx] = iconWidth
+	}
+	// If still wider than available space (e.g. KeepFullMediaPill in narrow taskbar slot), shrink media pill gracefully.
+	if hasMedia && !expanded && !mediaAsCircle && pillRowW > maxRowW {
+		overflowW := pillRowW - maxRowW
+		newMediaW := max(pillH, rowMediaW-overflowW)
+		pillRowW -= rowMediaW - newMediaW
+		rowMediaW = newMediaW
 	}
 
 	refW := pillRowW
 	if anyOpen {
 		refW = max(refW, cardWidth)
 	}
-	center := anchorCenterX(cfg, refW)
+	center := a.effectiveAnchorCenterX(cfg, refW)
 	clampX := func(x, w float32) float32 {
 		return max(0, min(width-w, x))
 	}
 
 	out := islandTargets{
-		agents:      make([]ui.Rect, nAgents),
-		agentRads:   make([]float32, nAgents),
-		agentMorphs: make([]float32, nAgents),
+		agents:        make([]ui.Rect, nAgents),
+		agentRads:     make([]float32, nAgents),
+		agentMorphs:   make([]float32, nAgents),
+		stacked:       stacked,
+		stackOrder:    order,
+		stackOverflow: stackOverflow,
+		stackFrontIdx: -1,
+	}
+	if len(order) > 0 {
+		out.stackFrontIdx = order[len(order)-1]
 	}
 
-	// Place pill row items left-to-right: non-expanded agents, then non-expanded media.
 	curX := clampX(center-pillRowW/2, pillRowW)
-	for i := range sources {
-		if i == openIdx {
-			continue
-		}
-		out.agents[i] = rect(curX, pillY, pillWidths[i], pillH)
-		out.agentRads[i] = pillR
-		out.agentMorphs[i] = 0
-		curX += pillWidths[i] + pillGap
+	if taskbarMode {
+		curX = 6
 	}
+	if fpsPillW > 0 {
+		out.fps = rect(curX, pillY, fpsPillW, pillH)
+		curX += fpsPillW + gap
+	}
+	if stacked {
+		startX := curX
+		visStart := nAgents - stackVis
+		for pos, idx := range order {
+			slotIdx := pos - visStart
+			if slotIdx < 0 {
+				slotIdx = 0
+			}
+			out.agents[idx] = rect(startX+stackOverlap*float32(slotIdx), pillY, pillH, pillH)
+			out.agentRads[idx] = pillR
+			out.agentMorphs[idx] = 0
+		}
+		out.stackBounds = rect(startX, pillY, stackW, pillH)
+		curX += stackW + gap
+	} else {
+		for i := range sources {
+			if i == openIdx {
+				continue
+			}
+			out.agents[i] = rect(curX, pillY, pillWidths[i], pillH)
+			out.agentRads[i] = pillR
+			out.agentMorphs[i] = 0
+			curX += pillWidths[i] + gap
+		}
+	}
+
 	if hasMedia && !expanded {
 		out.media = rect(curX, pillY, rowMediaW, pillH)
 		out.mediaRad = pillR
@@ -232,6 +401,9 @@ func (a *app) computeTargetsMultiSized(cfg config, base, lyricPillW float32, exp
 	// Place expanded media card.
 	if expanded && hasMedia {
 		mx := clampX(center-cardWidth/2, cardWidth)
+		if taskbarMode {
+			mx = 6
+		}
 		out.media = rect(mx, cardY, cardWidth, cardHeight)
 		out.mediaRad = 28
 		out.mediaMorph = 1
@@ -248,6 +420,9 @@ func (a *app) computeTargetsMultiSized(cfg config, base, lyricPillW float32, exp
 		aw := agentCardWidth
 		h := agentCardHeightFor(hSrc, pending, showSessions)
 		dx := clampX(center-aw/2, aw)
+		if taskbarMode {
+			dx = 6
+		}
 		dy := cardY
 		if bottom {
 			dy = max(4, pillY-rowGap-h)
@@ -273,14 +448,17 @@ func (a *app) computeTargets(cfg config, base, lyricPillW float32, expanded, dsh
 	return a.computeTargetsMulti(cfg, base, lyricPillW, expanded, openSrc, sources)
 }
 
-func (a *app) applyShapes(mediaRect ui.Rect, mediaR float32, agentRects []ui.Rect, agentRads []float32) {
+func (a *app) applyShapes(mediaRect ui.Rect, mediaR float32, agentRects []ui.Rect, agentRads []float32, fpsRect ui.Rect) {
 	a.frame = mediaRect
 	a.agentRects = agentRects
+	a.fpsRect = fpsRect
 	hit := boxRegion(mediaRect)
 	mr := float32(math.Round(float64(mediaR)))
+	fpsReg := boxRegion(fpsRect)
+	fpsRad := float32(math.Round(float64(fpsRect.H / 2)))
 	regs := make([]mygo.Rectangle, len(agentRects))
 	rads := make([]float32, len(agentRects))
-	changed := hit != a.region || mr != a.regionRadius || len(regs) != len(a.agentRegions)
+	changed := hit != a.region || mr != a.regionRadius || fpsReg != a.fpsRegion || len(regs) != len(a.agentRegions)
 	for i, r := range agentRects {
 		regs[i] = boxRegion(r)
 		rads[i] = float32(math.Round(float64(agentRads[i])))
@@ -291,6 +469,8 @@ func (a *app) applyShapes(mediaRect ui.Rect, mediaR float32, agentRects []ui.Rec
 	if changed && a.win != nil {
 		a.region = hit
 		a.regionRadius = mr
+		a.fpsRegion = fpsReg
+		a.fpsRadius = fpsRad
 		a.agentRegions = regs
 		a.agentRadii = rads
 		a.shape()

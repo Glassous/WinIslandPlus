@@ -37,7 +37,7 @@
 | Codex（ChatGPT Work） | `%CODEX_HOME%`（默认 `%USERPROFILE%\.codex`）下 `sessions\YYYY\MM\DD\rollout-*.jsonl`，并用 `state_5.sqlite` 补全会话标题、分支、子代理数 | `codex-status.json` | 5h/周额度（本地 `auth.json` 每 30 秒查询，也可由会话内 rate_limits 事件补充） |
 | Antigravity（AGY） | `%USERPROFILE%\.gemini\antigravity\brain\*\.system_generated\logs\transcript.jsonl`（含 `antigravity-cli`） | `antigravity-status.json` | 从本机 Hub 读取 Gemini 与 Claude/GPT 两组 5h/周额度；支持「追问」与终端续聊 |
 | Claude Code | `%CLAUDE_CONFIG_DIR%`（默认 `%USERPROFILE%\.claude`）下 `projects\*\*.jsonl` | `claude-status.json` | 用本地 OAuth 凭据查询账户 5h/周额度（5 分钟）；会话成本（USD）、轮次、上下文、耗时、增删行数 |
-| Grok Build（Cursor） | `%APPDATA%\Cursor\User\globalStorage\state.vscdb` 与 `%USERPROFILE%\.grok\agent-host-daemon` | `cursor-status.json` | 最近会话状态、模型、上下文；每 2 分钟查询本期套餐剩余比例（明确为 5 小时或 7 天窗口时归入对应额度） |
+| Grok Build（Cursor） | `%APPDATA%\Cursor\User\globalStorage\state.vscdb` 与 `%USERPROFILE%\.grok\agent-host-daemon` | `cursor-status.json` | 最近会话状态、模型、上下文。使用 Grok CLI 登录后，每 2 分钟查询订阅的周额度或本期额度 |
 | WorkBuddy CN | `%USERPROFILE%\.workbuddy\projects\*\*.jsonl` 与 `workbuddy.db` | `workbuddy-status.json` | 工具、模型、输入/输出/缓存 token、上下文、最近会话已用积分 |
 | WorkBuddy Code CN | `%USERPROFILE%\.codebuddy\projects\*\*.jsonl` 与 `codebuddy.db` | `codebuddy-status.json` | 会话状态、模型、token、待审改动与安全提示 |
 | Trae CN | `%APPDATA%\Trae CN\logs\*\window*\renderer.log` | `trae-status.json` | 任务状态、模型、工具、最近一轮已用积分 |
@@ -46,6 +46,8 @@
 | ZCode | `%USERPROFILE%\.zcode\cli\db\db.sqlite` 与 `%USERPROFILE%\.zcode\v2\tasks-index.sqlite` | `zcode-status.json` | 会话状态、模型、token、耗时、首字延迟、重试、后台流程/自动化/闲时队列 |
 
 > 状态文件可只覆盖部分字段；文件更新时间超过 120 秒会被忽略，回落到自动探测。字段契约见 [docs/dsh-status.md](docs/dsh-status.md)。
+
+Grok Build 新版桌面端可配合 [官方 Grok CLI](https://docs.grok.com/build/overview) 获取订阅额度。在 CLI 运行 `grok login`，使用和桌面端相同的账户。登录完成后可通过 Grok Build 卡片上的「刷额度」立即查询。CLI 凭据过期时，由官方 CLI 更新登录会话。
 
 - **阶段识别**：统一为 `idle` / `thinking` / `tool` / `waiting` / `error` / `retrying` / `compacting` / `done`，用颜色状态点、边框脉冲与短词展示；超过 2 分钟的 `done` 或超过 5 分钟的活动状态自动回落为空闲。日志解析比较当前活跃阶段后，按「等待确认 > 出错 > 工具 > 重试 / 压缩 > 思考 > 完成」优先选择主会话。
 - **折叠显示**：五种样式可在设置中切换：

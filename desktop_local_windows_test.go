@@ -17,8 +17,23 @@ func TestDesktopLocal(t *testing.T) {
 		d := desktopSession{id: agent.id}
 		d.scan(os.Getenv("USERPROFILE"), os.Getenv("APPDATA"), true, now)
 		if agent.id == sourceGrok {
-			q, status, ok := fetchGrokQuota(context.Background(), quotaClient, d.db)
+			var q quotaSnapshot
+			var status int
+			var ok bool
+			authPath := grokAuthPath(d.home)
+			if info, err := os.Stat(authPath); err == nil {
+				q, status, ok = fetchGrokBilling(context.Background(), quotaClient, authPath)
+				d.quota.modified = info.ModTime()
+				if !ok {
+					t.Errorf("signed-in Grok CLI billing unavailable (status %d)", status)
+				}
+			} else {
+				q, status, ok = fetchGrokQuota(context.Background(), quotaClient, d.db)
+			}
 			t.Logf("Grok status=%d ok=%t period=%t", status, ok, q.period != nil)
+			if q.QuotaWeekReset > 0 {
+				t.Logf("Grok weekly reset=%s", time.Unix(q.QuotaWeekReset, 0).Local().Format(time.RFC3339))
+			}
 			d.quota.next = now.Add(time.Hour)
 			if ok {
 				d.quota.cached = q

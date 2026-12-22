@@ -139,6 +139,35 @@ func TestGrokAccountAndComposer(t *testing.T) {
 	}
 }
 
+func TestGrokBillingPeriods(t *testing.T) {
+	now := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
+	body := []byte(`{"subscriptionTier":"Premium","config":{
+		"creditUsagePercent":4,"productUsage":[{"product":"GrokBuild","usagePercent":1}],
+		"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","start":"2026-12-20T12:00:00Z","end":"2026-12-28T00:00:00Z"}}}`)
+	q, ok := parseGrokBilling(body, now)
+	if !ok || q.QuotaWeekUsed == nil || *q.QuotaWeekUsed != 4 || q.Quota5hUsed != nil ||
+		q.QuotaWeekReset != time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC).Unix() || q.PlanType != "Premium" {
+		t.Fatalf("weekly billing was not parsed correctly: %+v", q)
+	}
+	h := harness{Source: sourceGrok, quotaWindows: q.quotaWindows}
+	if got, _ := h.pillMetrics(agentModes[2]); got != "周剩余 96%" {
+		t.Fatalf("weekly meter: %q", got)
+	}
+
+	body = []byte(`{"config":{"currentPeriod":{
+		"type":"USAGE_PERIOD_TYPE_MONTHLY","start":"2026-12-01T00:00:00Z","end":"2027-01-01T00:00:00Z"}}}`)
+	q, ok = parseGrokBilling(body, now)
+	if !ok || q.period == nil || q.period.used != 0 || q.hasQuota() {
+		t.Fatalf("active monthly cycle with default zero: %+v", q)
+	}
+	if _, ok := parseGrokBilling(body, now.AddDate(0, 1, 0)); ok {
+		t.Fatal("accepted an expired billing cycle")
+	}
+	if _, ok := parseGrokBilling([]byte(`{"config":{}}`), now); ok {
+		t.Fatal("accepted a missing billing cycle")
+	}
+}
+
 func TestCrowdedAgentRow(t *testing.T) {
 	a := app{track: track{title: "Song"}}
 	sources := []*harness{{Source: sourceDsh}, {Source: sourceCodex}, {Source: sourceAntigravity}, {Source: sourceClaude}}
@@ -147,6 +176,9 @@ func TestCrowdedAgentRow(t *testing.T) {
 	}
 	sources[7].Stage = "waiting"
 	for _, mode := range agentModes {
+		if mode == agentModes[5] {
+			continue // stacked mode intentionally overlaps cards when collapsed
+		}
 		cfg := config{Placement: placements[0], AgentMode: mode}
 		targets := a.computeTargetsMulti(cfg, 96, 400, false, "", sources)
 		var end float32

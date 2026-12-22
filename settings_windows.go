@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,81 +19,255 @@ const (
 )
 
 var root = filepath.Join(os.Getenv("LOCALAPPDATA"), appName)
-var placements = []string{"顶部居中", "左上角", "右上角", "底部居中", "自定义"}
+var placements = []string{"顶部居中", "左上角", "右上角", "底部居中", "自定义", "系统底栏"}
 var styles = []string{"歌词", "频谱", "进度环"}
-var agentModes = []string{"状态与用量", "上下文长度", "额度 (5h/周)", "简化额度", "精简图标"}
+var agentModes = []string{"状态与用量", "上下文长度", "额度 (5h/周)", "简化额度", "精简图标", "堆叠模式", "自定义组合"}
+var quotaStyles = []string{"双环", "双线"}
+var fpsModes = []string{"常驻关", "仅全屏应用", "常驻开"}
+var fpsFormats = []string{"数值 + FPS", "仅数值", "FPS + 帧时间"}
+var stackExpandModes = []string{"精简图标", "简化额度", "状态与用量", "自定义组合"}
+
+type pillSpec struct {
+	Icon       bool `json:"icon"`
+	Dot        bool `json:"dot"`
+	Stage      bool `json:"stage"`
+	Tokens     bool `json:"tokens"`
+	Context    bool `json:"context"`
+	QuotaText  bool `json:"quotaText"`
+	QuotaGraph bool `json:"quotaGraph"`
+	Badges     bool `json:"badges"`
+}
+
+func presetPillSpec(mode string) pillSpec {
+	switch mode {
+	case agentModes[1]: // 上下文长度
+		return pillSpec{Icon: true, Context: true}
+	case agentModes[2]: // 额度 (5h/周)
+		return pillSpec{Icon: true, QuotaText: true}
+	case agentModes[3]: // 简化额度
+		return pillSpec{Icon: true, QuotaGraph: true}
+	case agentModes[4]: // 精简图标
+		return pillSpec{Icon: true}
+	default: // 状态与用量
+		return pillSpec{Icon: true, Dot: true, Stage: true, Tokens: true, QuotaGraph: true, Badges: true}
+	}
+}
+
+func resolvePillSpec(mode string, cfg config) pillSpec {
+	if mode == agentModes[6] { // 自定义组合
+		return cfg.PillSpec
+	}
+	if mode == agentModes[5] { // 堆叠模式展开后
+		if cfg.StackExpandMode == agentModes[6] {
+			return cfg.PillSpec
+		}
+		return presetPillSpec(cfg.StackExpandMode)
+	}
+	return presetPillSpec(mode)
+}
+
+func (s pillSpec) isEmpty() bool {
+	return !s.Icon && !s.Dot && !s.Stage && !s.Tokens && !s.Context && !s.QuotaText && !s.QuotaGraph && !s.Badges
+}
+
+func (s pillSpec) summary() string {
+	var items []string
+	if s.Icon {
+		items = append(items, "图标")
+	}
+	if s.Dot {
+		items = append(items, "点")
+	}
+	if s.Stage {
+		items = append(items, "状态")
+	}
+	if s.Tokens {
+		items = append(items, "用量")
+	}
+	if s.Context {
+		items = append(items, "上下文")
+	}
+	if s.QuotaText {
+		items = append(items, "额度文字")
+	}
+	if s.QuotaGraph {
+		items = append(items, "额度图")
+	}
+	if s.Badges {
+		items = append(items, "徽标")
+	}
+	if len(items) == 0 {
+		return "无内容"
+	}
+	return strings.Join(items, " + ")
+}
 
 type config struct {
 	DshEnabled, CodexEnabled, AntigravityEnabled, ClaudeEnabled   bool
 	GrokBuildEnabled, WorkBuddyEnabled, TraeEnabled, QoderEnabled bool
 	CodeBuddyEnabled, OpenCodeEnabled, ZCodeEnabled               bool
-	AutoExpandAlerts, NotifyToast, NotifySound, PreferDeepLink    bool
+	AutoExpandAlerts, AutoExpandOnDone, NotifyToast, NotifySound, PreferDeepLink bool
 	HookBridgeEnabled                                             bool
 	NotifyDismissSeconds                                          float64
 	ApprovalTimeoutSeconds                                        float64
 	AgentMode                                                     string
+	PillSpec                                                      pillSpec
+	PillSpecInit                                                  bool
+	IdleCompactIcon                                               bool
+	QuotaStyle                                                    string
+	QuotaBarWidth                                                 float64
+	StackOverlap                                                  float64
+	StackMaxIcons                                                 float64
+	StackExpandMode                                               string
+	KeepFullMediaPill                                             bool
 	PillWidth, AnchorX, AnchorY                                   float64
+	PillGap                                                       float64
+	PillOpacity                                                   float64
+	AmbientGlow                                                   bool
+	GlowIntensity                                                 float64
+	TwoLineLyrics                                                 bool
 	Monitor                                                       int64
 	Placement, Style                                              string
 	Persistent, PauseCollapse, IdleCollapse, Highlight, Online    bool
 	IdleSeconds                                                   float64
+	FPSMode                                                       string
+	FPSFormat                                                     string
+	FPSWarnLow                                                    float64
+	FPSWarnMid                                                    float64
+	FPSIgnoreList                                                 string
+	FPSIntervalMs                                                 float64
+	FullscreenCustomEnabled                                       bool
+	FullscreenAnchorX                                             float64
+	FullscreenAnchorY                                             float64
+	FullscreenClickThrough                                        bool
+	FullscreenKeepOnTop                                           bool
+	TaskbarLeftOffset                                             float64
+	TaskbarMaxWidth                                               float64
+	TaskbarBgMatch                                                bool
 	Offset                                                        map[string]int
 }
 
-func load() (config, error) {
-	cfg := config{
-		DshEnabled:             true,
-		CodexEnabled:           true,
-		AntigravityEnabled:     true,
-		ClaudeEnabled:          true,
-		GrokBuildEnabled:       true,
-		WorkBuddyEnabled:       true,
-		CodeBuddyEnabled:       true,
-		TraeEnabled:            true,
-		QoderEnabled:           true,
-		OpenCodeEnabled:        true,
-		ZCodeEnabled:           true,
-		AutoExpandAlerts:       true,
-		NotifyDismissSeconds:   25,
-		NotifyToast:            false,
-		NotifySound:            false,
-		PreferDeepLink:         false,
-		HookBridgeEnabled:      true,
-		ApprovalTimeoutSeconds: 60,
-		AgentMode:              agentModes[0],
-		PillWidth:              68,
-		AnchorX:                0.5,
-		Placement:              placements[0],
-		Style:                  styles[0],
-		Persistent:             true,
-		PauseCollapse:          true,
-		IdleCollapse:           true,
-		Highlight:              true,
-		Online:                 true,
-		IdleSeconds:            8,
-		Offset:                 map[string]int{},
+func containsStr(slice []string, val string) bool {
+	for _, s := range slice {
+		if s == val {
+			return true
+		}
 	}
-	b, e := os.ReadFile(filepath.Join(root, "settings-mygo.json"))
-	if errors.Is(e, os.ErrNotExist) {
-		return migrate(cfg)
+	return false
+}
+
+func defaultConfig() config {
+	return config{
+		DshEnabled:              true,
+		CodexEnabled:            true,
+		AntigravityEnabled:      true,
+		ClaudeEnabled:           true,
+		GrokBuildEnabled:        true,
+		WorkBuddyEnabled:        true,
+		CodeBuddyEnabled:        true,
+		TraeEnabled:             true,
+		QoderEnabled:            true,
+		OpenCodeEnabled:         true,
+		ZCodeEnabled:            true,
+		AutoExpandAlerts:        true,
+		AutoExpandOnDone:        false,
+		NotifyDismissSeconds:    25,
+		NotifyToast:             false,
+		NotifySound:             false,
+		PreferDeepLink:          false,
+		HookBridgeEnabled:       true,
+		ApprovalTimeoutSeconds:  60,
+		AgentMode:               agentModes[0],
+		PillSpec:                presetPillSpec(agentModes[0]),
+		PillSpecInit:            true,
+		IdleCompactIcon:         false,
+		QuotaStyle:              quotaStyles[0],
+		QuotaBarWidth:           56,
+		StackOverlap:            14,
+		StackMaxIcons:           5,
+		StackExpandMode:         agentModes[0],
+		KeepFullMediaPill:       false,
+		PillWidth:               68,
+		PillGap:                 8,
+		PillOpacity:             1.0,
+		AmbientGlow:             true,
+		GlowIntensity:           1.0,
+		TwoLineLyrics:           true,
+		AnchorX:                 0.5,
+		Placement:               placements[0],
+		Style:                   styles[0],
+		Persistent:              true,
+		PauseCollapse:           true,
+		IdleCollapse:            true,
+		Highlight:               true,
+		Online:                  true,
+		IdleSeconds:             8,
+		FPSMode:                 fpsModes[1], // 仅全屏应用
+		FPSFormat:               fpsFormats[0],
+		FPSWarnLow:              30,
+		FPSWarnMid:              60,
+		FPSIgnoreList:           "vlc.exe,potplayermini64.exe",
+		FPSIntervalMs:           500,
+		FullscreenCustomEnabled: false,
+		FullscreenAnchorX:       0.06,
+		FullscreenAnchorY:       0.03,
+		FullscreenClickThrough:  false,
+		FullscreenKeepOnTop:     true,
+		TaskbarLeftOffset:       156,
+		TaskbarMaxWidth:         520,
+		TaskbarBgMatch:          true,
+		Offset:                  map[string]int{},
 	}
-	if e == nil {
-		e = json.Unmarshal(b, &cfg)
-	}
+}
+
+func normalizeConfig(cfg *config) {
 	if cfg.Offset == nil {
 		cfg.Offset = map[string]int{}
 	}
-	validMode := false
-	for _, m := range agentModes {
-		if cfg.AgentMode == m {
-			validMode = true
-			break
-		}
+	if !containsStr(placements, cfg.Placement) {
+		cfg.Placement = placements[0]
 	}
-	if !validMode {
+	if !containsStr(styles, cfg.Style) {
+		cfg.Style = styles[0]
+	}
+	if !containsStr(agentModes, cfg.AgentMode) {
 		cfg.AgentMode = agentModes[0]
 	}
+	if !containsStr(quotaStyles, cfg.QuotaStyle) {
+		cfg.QuotaStyle = quotaStyles[0]
+	}
+	if !containsStr(fpsModes, cfg.FPSMode) {
+		cfg.FPSMode = fpsModes[1]
+	}
+	if !containsStr(fpsFormats, cfg.FPSFormat) {
+		cfg.FPSFormat = fpsFormats[0]
+	}
+	if !containsStr(stackExpandModes, cfg.StackExpandMode) {
+		cfg.StackExpandMode = agentModes[0]
+	}
+	if !cfg.PillSpecInit && cfg.PillSpec.isEmpty() {
+		cfg.PillSpec = presetPillSpec(cfg.AgentMode)
+		cfg.PillSpecInit = true
+	}
+	if cfg.PillSpec.isEmpty() {
+		cfg.PillSpec.Icon = true
+	}
+	cfg.QuotaBarWidth = min(92, max(40, cfg.QuotaBarWidth))
+	cfg.StackOverlap = min(22, max(10, cfg.StackOverlap))
+	cfg.StackMaxIcons = min(8, max(2, cfg.StackMaxIcons))
 	cfg.PillWidth = min(96, max(60, cfg.PillWidth))
+	if cfg.PillGap <= 0 {
+		cfg.PillGap = 8
+	}
+	cfg.PillGap = min(16, max(4, cfg.PillGap))
+	if cfg.PillOpacity <= 0 {
+		cfg.PillOpacity = 1.0
+	}
+	cfg.PillOpacity = min(1.0, max(0.55, cfg.PillOpacity))
+	if cfg.GlowIntensity <= 0 {
+		cfg.GlowIntensity = 1.0
+	}
+	cfg.GlowIntensity = min(1.0, max(0.2, cfg.GlowIntensity))
 	cfg.IdleSeconds = min(60, max(2, cfg.IdleSeconds))
 	if cfg.NotifyDismissSeconds <= 0 {
 		cfg.NotifyDismissSeconds = 25
@@ -104,8 +277,42 @@ func load() (config, error) {
 		cfg.ApprovalTimeoutSeconds = 60
 	}
 	cfg.ApprovalTimeoutSeconds = min(120, max(15, cfg.ApprovalTimeoutSeconds))
+	if cfg.FPSWarnLow <= 0 {
+		cfg.FPSWarnLow = 30
+	}
+	cfg.FPSWarnLow = min(120, max(10, cfg.FPSWarnLow))
+	if cfg.FPSWarnMid <= cfg.FPSWarnLow {
+		cfg.FPSWarnMid = max(60, cfg.FPSWarnLow+15)
+	}
+	cfg.FPSWarnMid = min(240, max(cfg.FPSWarnLow+5, cfg.FPSWarnMid))
+	if cfg.FPSIntervalMs <= 0 {
+		cfg.FPSIntervalMs = 500
+	}
+	cfg.FPSIntervalMs = min(2000, max(250, cfg.FPSIntervalMs))
+	cfg.FullscreenAnchorX = min(1, max(0, cfg.FullscreenAnchorX))
+	cfg.FullscreenAnchorY = min(1, max(0, cfg.FullscreenAnchorY))
+	cfg.TaskbarLeftOffset = min(600, max(0, cfg.TaskbarLeftOffset))
+	if cfg.TaskbarMaxWidth <= 0 {
+		cfg.TaskbarMaxWidth = 520
+	}
+	cfg.TaskbarMaxWidth = min(900, max(160, cfg.TaskbarMaxWidth))
+}
+
+func load() (config, error) {
+	cfg := defaultConfig()
+	b, e := os.ReadFile(filepath.Join(root, "settings-mygo.json"))
+	if errors.Is(e, os.ErrNotExist) {
+		migrated, me := migrate(cfg)
+		normalizeConfig(&migrated)
+		return migrated, me
+	}
+	if e == nil {
+		e = json.Unmarshal(b, &cfg)
+	}
+	normalizeConfig(&cfg)
 	return cfg, e
 }
+
 func atomicSave(path string, v any) error {
 	b, e := json.MarshalIndent(v, "", "  ")
 	if e != nil {
@@ -133,7 +340,9 @@ func atomicSave(path string, v any) error {
 	}
 	return os.Rename(f.Name(), path)
 }
+
 func startupCommand() string { exe, _ := os.Executable(); return `"` + exe + `" --autostart` }
+
 func startup() (bool, error) {
 	k, e := registry.OpenKey(registry.CURRENT_USER, runPath, registry.QUERY_VALUE)
 	if errors.Is(e, registry.ErrNotExist) {
@@ -170,6 +379,7 @@ func startup() (bool, error) {
 	}
 	return true, nil
 }
+
 func setStartup(on bool) error {
 	k, _, e := registry.CreateKey(registry.CURRENT_USER, runPath, registry.SET_VALUE)
 	if e != nil {
@@ -198,11 +408,14 @@ func setStartup(on bool) error {
 }
 
 type draft struct {
-	cfg           config
-	auto, wasAuto bool
-	player, song  int
-	key           string
-	warning       string
+	cfg            config
+	auto, wasAuto  bool
+	player, song   int
+	key            string
+	warning        string
+	page           string
+	previewUnstack bool
+	fsBoxRect      ui.Rect
 }
 
 func (a *app) openSettings() {
@@ -212,9 +425,10 @@ func (a *app) openSettings() {
 		return
 	}
 	on, err := startup()
-	d := &draft{cfg: a.cfg, auto: on, wasAuto: on}
+	d := &draft{cfg: a.cfg, auto: on, wasAuto: on, page: "home"}
 	a.draft = d
 	a.visibility()
+	a.updateClickThrough()
 	a.win.Invalidate()
 	if err != nil {
 		d.warning = err.Error()
@@ -224,11 +438,11 @@ func (a *app) openSettings() {
 	}
 	a.settings = mygo.NewWindow(mygo.WindowOptions{
 		Title:          "WinIslandPlus 设置",
-		Width:          492,
-		Height:         740,
+		Width:          520,
+		Height:         700,
 		DisableResize:  true,
 		TitleBarStyle:  mygo.TitleBarHidden,
-		TitleBarHeight: 40,
+		TitleBarHeight: 42,
 		Content:        ui.View(func(c *ui.Context) { a.preferences(c, d) }),
 	})
 	a.settings.OnFocus(func() {
@@ -247,16 +461,19 @@ func (a *app) openSettings() {
 		a.drag = nil
 		a.visibility()
 		a.place()
+		a.updateClickThrough()
 		a.win.Invalidate()
 	})
 	a.settings.Focus()
 }
+
 func (a *app) save(d *draft) error {
 	if d.auto != d.wasAuto {
 		if e := setStartup(d.auto); e != nil {
 			return e
 		}
 	}
+	normalizeConfig(&d.cfg)
 	if e := atomicSave(filepath.Join(root, "settings-mygo.json"), d.cfg); e != nil {
 		if d.auto != d.wasAuto {
 			return errors.Join(e, setStartup(d.wasAuto))
@@ -272,8 +489,12 @@ func (a *app) save(d *draft) error {
 	}
 	onlineChanged := d.cfg.Online != a.cfg.Online
 	bridgeChanged := d.cfg.HookBridgeEnabled != a.cfg.HookBridgeEnabled
+	modeChanged := d.cfg.AgentMode != a.cfg.AgentMode
 	a.cfg = d.cfg
 	a.loadErr = nil
+	if modeChanged {
+		a.stackOpen = false
+	}
 	if bridgeChanged && a.bridge != nil {
 		if a.cfg.HookBridgeEnabled {
 			_ = a.bridge.start()
@@ -284,14 +505,88 @@ func (a *app) save(d *draft) error {
 	if harnessChanged {
 		a.monitorHarness()
 	}
+	a.syncFPSState()
 	a.place()
 	a.visibility()
+	a.updateClickThrough()
 	if onlineChanged {
 		a.lookup(false)
 	}
 	a.win.Invalidate()
 	return nil
 }
+
+type settingsTheme struct {
+	dark          bool
+	pageBg        ui.Color
+	cardBg        ui.Color
+	cardHover     ui.Color
+	cardStroke    ui.Color
+	footerBg      ui.Color
+	textPrimary   ui.Color
+	textSecondary ui.Color
+	accent        ui.Color
+	accentSoft    ui.Color
+	warnColor     ui.Color
+	previewBg     ui.Color
+}
+
+func makeSettingsTheme(dark bool) settingsTheme {
+	if dark {
+		return settingsTheme{
+			dark:          true,
+			pageBg:        ui.Hex("#1e1e20"),
+			cardBg:        ui.Hex("#2a2a2e"),
+			cardHover:     ui.Hex("#323238"),
+			cardStroke:    ui.RGBA(255, 255, 255, 0.08),
+			footerBg:      ui.Hex("#252528"),
+			textPrimary:   ui.Hex("#f5f5f7"),
+			textSecondary: ui.RGBA(255, 255, 255, 0.65),
+			accent:        ui.Hex("#6ee7b7"),
+			accentSoft:    ui.RGBA(110, 231, 183, 0.14),
+			warnColor:     ui.Hex("#fbbf24"),
+			previewBg:     ui.Hex("#121215"),
+		}
+	}
+	return settingsTheme{
+		dark:          false,
+		pageBg:        ui.Hex("#f3f3f5"),
+		cardBg:        ui.Hex("#fbfbfc"),
+		cardHover:     ui.Hex("#f0f0f4"),
+		cardStroke:    ui.RGBA(0, 0, 0, 0.07),
+		footerBg:      ui.Hex("#f6f6f8"),
+		textPrimary:   ui.Hex("#1b1b1e"),
+		textSecondary: ui.RGBA(0, 0, 0, 0.58),
+		accent:        ui.Hex("#059669"),
+		accentSoft:    ui.RGBA(5, 150, 105, 0.10),
+		warnColor:     ui.Hex("#b45309"),
+		previewBg:     ui.Hex("#18181c"),
+	}
+}
+
+func pageTitle(page string) string {
+	switch page {
+	case "appearance":
+		return "外观与位置"
+	case "collapse":
+		return "折叠显示"
+	case "ai":
+		return "AI 状态岛与工具"
+	case "fps":
+		return "帧率显示"
+	case "notify":
+		return "通知与实时审批"
+	case "behavior":
+		return "交互与全屏行为"
+	case "lyrics":
+		return "歌词与媒体"
+	case "stats":
+		return "今日统计与数据"
+	default:
+		return "WinIslandPlus 设置"
+	}
+}
+
 func (a *app) preferences(c *ui.Context, d *draft) {
 	t := a.track
 	if d.key != t.key() {
@@ -299,225 +594,78 @@ func (a *app) preferences(c *ui.Context, d *draft) {
 		d.player = a.cfg.playerOffset(t)
 		d.song = a.cfg.songOffset(t)
 	}
-	dark := c.Theme().Dark
-	pageBg := ui.Hex("#f3f3f3")
-	cardBg := ui.Hex("#fbfbfb")
-	cardStroke := ui.RGBA(0, 0, 0, 0.06)
-	footerBg := ui.Hex("#f6f6f6")
-	textPrimary := ui.Hex("#1b1b1b")
-	textSecondary := ui.RGBA(0, 0, 0, 0.61)
-	warnColor := ui.Hex("#b45309")
-	if dark {
-		pageBg = ui.Hex("#202020")
-		cardBg = ui.Hex("#2c2c2c")
-		cardStroke = ui.RGBA(255, 255, 255, 0.07)
-		footerBg = ui.Hex("#272727")
-		textPrimary = ui.Hex("#ffffff")
-		textSecondary = ui.RGBA(255, 255, 255, 0.72)
-		warnColor = ui.Hex("#fbbf24")
+	if d.page == "" {
+		d.page = "home"
 	}
-
-	c.Root().Background(pageBg)
-
-	section := func(title string) {
-		ui.Text(c, title).FontSize(12).Bold().TextColor(textSecondary).Padding(8, 4, 2, 4)
-	}
-	card := func(body func()) {
-		ui.Column(c).FillWidth().Background(cardBg).Border(1, cardStroke).Radius(8).Padding(12, 16).Gap(10).Children(body)
-	}
-	row := func(label string, body func()) {
-		ui.Row(c).FillWidth().Height(30).AlignItems(ui.Center).Gap(10).Children(func() {
-			ui.Text(c, label).FontSize(13.5).TextColor(textPrimary)
-			ui.Spacer(c)
-			body()
-		})
-	}
-	toggle := func(label string, v *bool) { row(label, func() { ui.Switch(c, v) }) }
-	agentToggle := func(source, label string, v *bool) {
-		ui.Row(c).FillWidth().Height(30).AlignItems(ui.Center).Gap(8).Children(func() {
-			if ico := a.agentIcon(source); ico != nil {
-				ui.Image(c, ico).Width(16).Height(16).Radius(4)
-			}
-			ui.Text(c, label).FontSize(13.5).TextColor(textPrimary)
-			ui.Spacer(c)
-			ui.Switch(c, v)
-		})
-	}
-	offset := func(label string, n *int) {
-		row(label, func() {
-			if ui.Button(c, "-").MinWidth(40).Disabled(t.title == "").Clicked() {
-				*n = max(-5000, *n-100)
-			}
-			if ui.Button(c, fmt.Sprintf("%+d ms", *n)).MinWidth(92).Disabled(t.title == "").Clicked() {
-				*n = 0
-			}
-			if ui.Button(c, "+").MinWidth(40).Disabled(t.title == "").Clicked() {
-				*n = min(5000, *n+100)
-			}
-		})
-	}
+	th := makeSettingsTheme(c.Theme().Dark)
+	c.Root().Background(th.pageBg)
 
 	bar := c.TitleBar()
-	titleH := max(bar.Height, 40)
+	titleH := max(bar.Height, 42)
 
-	ui.Column(c).Fill().Background(pageBg).Children(func() {
-		// Integrated draggable title bar blending seamlessly into the settings window.
-		ui.Row(c).FillWidth().Height(titleH).Padding(0, bar.Right+12, 0, bar.Left+18).AlignItems(ui.Center).Gap(8).Background(pageBg).DragWindow().Children(func() {
-			if a.logo != nil {
-				ui.Image(c, a.logo).Width(18).Height(18).Radius(4)
+	ui.Column(c).Fill().Background(th.pageBg).Children(func() {
+		// Integrated draggable title bar with back button for subpages.
+		ui.Row(c).FillWidth().Height(titleH).Padding(0, bar.Right+12, 0, bar.Left+14).AlignItems(ui.Center).Gap(8).Background(th.pageBg).DragWindow().Children(func() {
+			if d.page != "home" {
+				back := ui.Row(c).Padding(5, 10).Radius(6).AlignItems(ui.Center).Gap(4).Cursor(ui.CursorPointer)
+				if back.Hovered() {
+					back.Background(th.cardHover)
+				}
+				back.Children(func() {
+					ui.Text(c, "← 返回").FontSize(12.5).TextColor(th.textPrimary)
+				})
+				if back.Clicked() {
+					d.page = "home"
+					a.settings.Invalidate()
+				}
+				ui.Text(c, pageTitle(d.page)).FontSize(13.5).Bold().TextColor(th.textPrimary)
+			} else {
+				if a.logo != nil {
+					ui.Image(c, a.logo).Width(18).Height(18).Radius(4)
+				}
+				ui.Text(c, "WinIslandPlus 设置").FontSize(13.5).Bold().TextColor(th.textPrimary)
 			}
-			ui.Text(c, "WinIslandPlus 设置").FontSize(13).Bold().TextColor(textPrimary)
 			ui.Spacer(c)
-			ui.Text(c, "打开时可拖动灵动岛").FontSize(11).TextColor(textSecondary)
+			if d.page == "home" {
+				ui.Text(c, "打开时可拖动灵动岛").FontSize(11).TextColor(th.textSecondary)
+			} else if d.page == "collapse" {
+				ui.Text(c, "上方实时预览").FontSize(11).TextColor(th.textSecondary)
+			}
 		})
 
-		// Scrollable grouped card content
+		// Scrollable active page content.
 		ui.Scroll(c).FillWidth().Grow(1).Children(func() {
-			ui.Column(c).FillWidth().Padding(4, 20, 14, 20).Gap(6).Children(func() {
-				oldPlacement, oldStyle, oldWidth := d.cfg.Placement, d.cfg.Style, d.cfg.PillWidth
-
-				section("常规与外观")
-				card(func() {
-					row("显示内容", func() { ui.Select(c, &d.cfg.Style, styles).Width(160) })
-					row("屏幕位置", func() { ui.Select(c, &d.cfg.Placement, placements).Width(160) })
-					row("胶囊尺寸", func() {
-						ui.Slider(c, &d.cfg.PillWidth, 60, 96).Width(134)
-						ui.Text(c, fmt.Sprintf("%.0f", d.cfg.PillWidth)).FontSize(12).TextColor(textSecondary).Width(22)
-					})
-					toggle("开机启动", &d.auto)
-				})
-				if oldPlacement != d.cfg.Placement || oldWidth != d.cfg.PillWidth || oldStyle != d.cfg.Style {
-					a.place()
-					a.win.Invalidate()
+			ui.Column(c).FillWidth().Padding(4, 20, 14, 20).Gap(8).Children(func() {
+				switch d.page {
+				case "appearance":
+					a.renderAppearancePage(c, d, th)
+				case "collapse":
+					a.renderCollapsePage(c, d, th)
+				case "ai":
+					a.renderAIToolsPage(c, d, th)
+				case "fps":
+					a.renderFPSPage(c, d, th)
+				case "notify":
+					a.renderNotifyPage(c, d, th)
+				case "behavior":
+					a.renderBehaviorPage(c, d, th)
+				case "lyrics":
+					a.renderLyricsPage(c, d, th, t)
+				case "stats":
+					a.renderStatsPage(c, d, th)
+				default:
+					a.renderSettingsHome(c, d, th)
 				}
-
-				section("AI 状态岛")
-				oldMode := d.cfg.AgentMode
-				card(func() {
-					row("折叠显示", func() { ui.Select(c, &d.cfg.AgentMode, agentModes).Width(160) })
-					agentToggle(sourceDsh, "DeepSeek Harness", &d.cfg.DshEnabled)
-					agentToggle(sourceCodex, "Codex", &d.cfg.CodexEnabled)
-					agentToggle(sourceAntigravity, "Antigravity", &d.cfg.AntigravityEnabled)
-					agentToggle(sourceClaude, "Claude Code", &d.cfg.ClaudeEnabled)
-					for _, agent := range desktopAgents {
-						agentToggle(agent.id, agent.label, agent.enabled(&d.cfg))
-					}
-				})
-				if oldMode != d.cfg.AgentMode {
-					a.win.Invalidate()
-				}
-
-				section("通知与交互")
-				card(func() {
-					toggle("通知/待确认自动展开", &d.cfg.AutoExpandAlerts)
-					row("自动忽略时长", func() {
-						ui.Slider(c, &d.cfg.NotifyDismissSeconds, 5, 120).Width(120)
-						ui.Text(c, fmt.Sprintf("%.0f 秒", d.cfg.NotifyDismissSeconds)).FontSize(12).TextColor(textSecondary).Width(42)
-					})
-					toggle("Windows 系统通知", &d.cfg.NotifyToast)
-					toggle("轻提示音", &d.cfg.NotifySound)
-					toggle("优先深链直达会话", &d.cfg.PreferDeepLink)
-					toggle("启用实时审批服务", &d.cfg.HookBridgeEnabled)
-					row("审批超时回退", func() {
-						ui.Slider(c, &d.cfg.ApprovalTimeoutSeconds, 15, 120).Width(120)
-						ui.Text(c, fmt.Sprintf("%.0f 秒", d.cfg.ApprovalTimeoutSeconds)).FontSize(12).TextColor(textSecondary).Width(42)
-					})
-					ui.Text(c, "超时或点「原窗口」一律交回原工具确认，绝不自动放行。").FontSize(11).TextColor(textSecondary)
-				})
-
-				section("实时审批联动（可选）")
-				card(func() {
-					for _, ht := range hookTargets() {
-						target := ht
-						installed := isHookInstalled(target)
-						ui.Row(c).FillWidth().Height(34).AlignItems(ui.Center).Gap(8).Children(func() {
-							if ico := a.agentIcon(target.ID); ico != nil {
-								ui.Image(c, ico).Width(18).Height(18).Radius(4)
-							}
-							ui.Column(c).Grow(1).Gap(1).Children(func() {
-								ui.Text(c, target.Label).FontSize(13).TextColor(textPrimary)
-								ui.Text(c, target.Note).FontSize(10.5).TextColor(textSecondary)
-							})
-							status := "未接入"
-							if installed {
-								status = "已接入"
-							}
-							ui.Badge(c, status)
-							btnLbl := "接入"
-							if installed {
-								btnLbl = "卸载"
-							}
-							if ui.Button(c, btnLbl).MinWidth(60).Clicked() {
-								var err error
-								if installed {
-									err = uninstallHookTarget(target)
-								} else {
-									err = installHookTarget(target)
-								}
-								if err != nil {
-									d.warning = target.Label + " 操作失败：" + err.Error()
-								} else {
-									d.warning = ""
-								}
-								a.settings.Invalidate()
-							}
-						})
-					}
-					ui.Text(c, "写入前自动生成 .winisland.bak 备份，卸载时仅移除本程序添加的项。").FontSize(11).TextColor(textSecondary)
-				})
-
-				section("今日统计")
-				card(func() {
-					summary := "暂无数据"
-					if a.stats != nil {
-						summary = a.stats.summaryLine()
-					}
-					ui.Row(c).FillWidth().Height(30).AlignItems(ui.Center).Gap(8).Children(func() {
-						ui.Text(c, summary).FontSize(12.5).TextColor(textPrimary).Grow(1)
-						if ui.Button(c, "清零").MinWidth(60).Clicked() {
-							if a.stats != nil {
-								a.stats.reset()
-							}
-							a.settings.Invalidate()
-						}
-					})
-				})
-
-				section("交互行为")
-				card(func() {
-					toggle("没有媒体时仍显示", &d.cfg.Persistent)
-					toggle("暂停时收起", &d.cfg.PauseCollapse)
-					row("自动收起", func() {
-						if d.cfg.IdleCollapse {
-							ui.Slider(c, &d.cfg.IdleSeconds, 2, 60).Width(110)
-							ui.Text(c, fmt.Sprintf("%.0f 秒", d.cfg.IdleSeconds)).FontSize(12).TextColor(textSecondary).Width(36)
-						}
-						ui.Switch(c, &d.cfg.IdleCollapse)
-					})
-				})
-
-				section("歌词设置")
-				card(func() {
-					toggle("在线匹配歌词", &d.cfg.Online)
-					toggle("逐字高亮", &d.cfg.Highlight)
-					offset("播放器偏移", &d.player)
-					offset("本曲偏移", &d.song)
-					note := "正值提前，负值延后，点击数值归零"
-					noteColor := textSecondary
-					if d.warning != "" {
-						note = d.warning
-						noteColor = warnColor
-					}
-					ui.Text(c, note).FontSize(11.5).TextColor(noteColor).Padding(2, 0, 0, 0)
-				})
 			})
 		})
 
-		// Pinned bottom action bar with subtle top divider.
-		ui.Column(c).FillWidth().Background(footerBg).Children(func() {
-			ui.Row(c).FillWidth().Height(1).Background(cardStroke)
-			ui.Row(c).FillWidth().Padding(12, 20).Gap(8).AlignItems(ui.Center).Children(func() {
-				if ui.Button(c, "刷新歌词").Disabled(t.title == "").Clicked() {
+		// Pinned bottom action bar.
+		ui.Column(c).FillWidth().Background(th.footerBg).Children(func() {
+			ui.Row(c).FillWidth().Height(1).Background(th.cardStroke)
+			ui.Row(c).FillWidth().Padding(11, 20).Gap(8).AlignItems(ui.Center).Children(func() {
+				if d.warning != "" {
+					ui.Text(c, d.warning).FontSize(11).TextColor(th.warnColor).Grow(1)
+				} else if ui.Button(c, "刷新歌词").Disabled(t.title == "").Clicked() {
 					a.lookup(true)
 				}
 				ui.Spacer(c)
@@ -545,6 +693,7 @@ func (a *app) preferences(c *ui.Context, d *draft) {
 		})
 	})
 }
+
 func copyOffsets(src map[string]int) map[string]int {
 	out := map[string]int{}
 	for k, v := range src {

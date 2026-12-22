@@ -238,6 +238,81 @@ func strokeArc(p *ui.Painter, cx, cy, r, startDeg, sweepDeg, width float32, c ui
 	p.StrokePath(&path, width, c)
 }
 
+const (
+	quotaBarMinW   float32 = 40
+	quotaBarMaxW   float32 = 92
+	quotaBarDefW   float32 = 56
+	quotaBarTrackH float32 = 3.5
+	quotaBarGap    float32 = 4
+)
+
+func quotaWidgetWidth(cfg config, h *harness) float32 {
+	if h == nil || !h.hasQuotaRing() {
+		return 0
+	}
+	if cfg.QuotaStyle == quotaStyles[1] {
+		if cfg.QuotaBarWidth >= float64(quotaBarMinW) {
+			return float32(cfg.QuotaBarWidth)
+		}
+		return quotaBarDefW
+	}
+	return pillRingSize
+}
+
+func drawQuotaBars(p *ui.Painter, x, cy, barW float32, h *harness, alpha float32) {
+	if h == nil || !h.hasQuotaRing() || barW <= 4 {
+		return
+	}
+	track := ui.Hex("#3a3a42").Alpha(alpha)
+	has5h := validQuotaPct(h.Quota5hUsed)
+	hasWeek := validQuotaPct(h.QuotaWeekUsed)
+
+	drawBar := func(by, bh float32, used *float64) {
+		r := bh / 2
+		p.Fill(rect(x, by, barW, bh), track, r)
+		left := float32(max(0, min(1, 1-*used/100)))
+		if fw := barW * left; fw > 0.5 {
+			p.Fill(rect(x, by, max(bh, fw), bh), quotaColor(used, mint).Alpha(alpha), r)
+		}
+	}
+
+	if has5h && hasWeek {
+		// Top bar: 5h remaining; bottom bar: weekly remaining.
+		topY := cy - quotaBarGap/2 - quotaBarTrackH
+		botY := cy + quotaBarGap/2
+		drawBar(topY, quotaBarTrackH, h.Quota5hUsed)
+		drawBar(botY, quotaBarTrackH, h.QuotaWeekUsed)
+		return
+	}
+
+	var used *float64
+	if has5h {
+		used = h.Quota5hUsed
+	} else if hasWeek {
+		used = h.QuotaWeekUsed
+	} else if h.desktop() && h.periodUsage != nil && validQuotaPct(&h.periodUsage.used) {
+		used = &h.periodUsage.used
+	}
+	if used == nil {
+		return
+	}
+	const singleH float32 = 5
+	drawBar(cy-singleH/2, singleH, used)
+}
+
+func drawQuotaGraphic(p *ui.Painter, rightX, cy float32, cfg config, h *harness, alpha float32) float32 {
+	if h == nil || !h.hasQuotaRing() {
+		return 0
+	}
+	if cfg.QuotaStyle == quotaStyles[1] {
+		bw := quotaWidgetWidth(cfg, h)
+		drawQuotaBars(p, rightX-bw, cy, bw, h, alpha)
+		return bw
+	}
+	drawQuotaRing(p, rightX-pillRingSize/2, cy, pillRingRadius, h, alpha)
+	return pillRingSize
+}
+
 func drawQuotaRing(p *ui.Painter, cx, cy, r float32, h *harness, alpha float32) {
 	if h == nil || !h.hasQuotaRing() {
 		return
@@ -393,25 +468,65 @@ func agentCardHeightFor(h *harness, pending *pendingApproval, showSessions bool)
 
 const pillBaseH float32 = 34
 
+func effectivePillSpec(mode string, cfg config, h *harness) pillSpec {
+	if h != nil && cfg.IdleCompactIcon && (h.Stage == "" || h.Stage == "idle") && mode != agentModes[5] {
+		return pillSpec{Icon: true}
+	}
+	return resolvePillSpec(mode, cfg)
+}
+
+func (h harness) pillQuotaText() string {
+	if h.Source == sourceGrok && h.Quota5hUsed == nil && h.QuotaWeekUsed != nil {
+		return "周剩余 " + remainingPct(h.QuotaWeekUsed)
+	}
+	if h.desktop() && !h.hasQuota() {
+		if h.Source == sourceGrok && h.periodUsage != nil {
+			return h.periodLabel()
+		}
+		if h.SessionCost != nil {
+			return h.money()
+		}
+		return h.sourceLabel()
+	}
+	if h.quotaGroup != "" {
+		return h.quotaGroup + " " + h.quotaShort()
+	}
+	return h.quotaShort()
+}
+
+func (h harness) specMetrics(spec pillSpec) (primary, secondary string) {
+	var pParts []string
+	if spec.Stage {
+		pParts = append(pParts, h.label())
+	}
+	if spec.Context {
+		pParts = append(pParts, h.contextShort())
+	}
+	if spec.QuotaText {
+		pParts = append(pParts, h.pillQuotaText())
+	}
+	primary = strings.Join(pParts, " · ")
+
+	var sParts []string
+	if spec.Tokens && !(h.desktop() && h.tokens() == 0 && len(pParts) > 0) {
+		sParts = append(sParts, formatCompactTokens(h.tokens()))
+	}
+	if spec.Badges {
+		if b := h.badgeSuffix(); b != "" {
+			sParts = append(sParts, b)
+		}
+	}
+	secondary = strings.Join(sParts, " ")
+	return primary, secondary
+}
+
 func (h harness) pillMetrics(mode string) (primary, secondary string) {
 	switch mode {
 	case agentModes[1]: // 上下文长度
 		return h.contextShort(), ""
 	case agentModes[2]: // 额度 (5h/周)
-		if h.desktop() && !h.hasQuota() {
-			if h.Source == sourceGrok && h.periodUsage != nil {
-				return h.periodLabel(), ""
-			}
-			if h.SessionCost != nil {
-				return h.money(), ""
-			}
-			return h.sourceLabel(), ""
-		}
-		if h.quotaGroup != "" {
-			return h.quotaGroup + " " + h.quotaShort(), ""
-		}
-		return h.quotaShort(), ""
-	case agentModes[3], agentModes[4]: // 简化额度, 精简图标
+		return h.pillQuotaText(), ""
+	case agentModes[3], agentModes[4], agentModes[5]: // 简化额度, 精简图标, 堆叠模式
 		return "", ""
 	default: // 状态与用量
 		if h.desktop() && h.tokens() == 0 {
@@ -437,24 +552,33 @@ const (
 	pillRingSize   float32 = 14
 )
 
-func measureAgentPillWidth(mode string, h *harness, hasIcon bool, measureFn func(string, float32) float32) float32 {
+func measureAgentPillWidthCfg(cfg config, mode string, h *harness, hasIcon bool, measureFn func(string, float32) float32) float32 {
 	if h == nil {
 		return pillPadX*2 + pillIconSize
 	}
-	if measureFn == nil {
-		return agentPillWidth(mode, h)
+	if mode == agentModes[5] {
+		return pillBaseH
 	}
-	primary, secondary := h.pillMetrics(mode)
-	showDot := mode == agentModes[0]
-	showRing := (mode == agentModes[0] || mode == agentModes[3]) && h.hasQuotaRing()
+	if measureFn == nil {
+		return agentPillWidthCfg(cfg, mode, h)
+	}
+	spec := effectivePillSpec(mode, cfg, h)
+	primary, secondary := h.specMetrics(spec)
+	showIcon := hasIcon && spec.Icon
+	showDot := spec.Dot
+	showGraph := spec.QuotaGraph && h.hasQuotaRing()
+	gw := float32(0)
+	if showGraph {
+		gw = quotaWidgetWidth(cfg, h)
+	}
 
-	if primary == "" && secondary == "" && !showDot && !showRing {
+	if primary == "" && secondary == "" && !showDot && !showGraph {
 		return pillPadX*2 + pillIconSize
 	}
 
 	w := pillPadX
 	hasPrev := false
-	if hasIcon {
+	if showIcon {
 		w += pillIconSize
 		hasPrev = true
 	}
@@ -483,16 +607,24 @@ func measureAgentPillWidth(mode string, h *harness, hasIcon bool, measureFn func
 		w += measureFn(secondary, 10.5)
 		hasPrev = true
 	}
-	if showRing {
+	if showGraph {
 		if hasPrev {
 			w += pillRingGap
 		}
-		w += pillRingSize
+		w += gw
 	}
 	return float32(math.Ceil(float64(w + pillPadX)))
 }
 
-func agentPillWidth(mode string, h *harness) float32 {
+func measureAgentPillWidth(mode string, h *harness, hasIcon bool, measureFn func(string, float32) float32) float32 {
+	return measureAgentPillWidthCfg(config{QuotaStyle: quotaStyles[0], StackExpandMode: agentModes[0]}, mode, h, hasIcon, measureFn)
+}
+
+func agentPillWidthCfg(cfg config, mode string, h *harness) float32 {
+	if mode == agentModes[5] {
+		return pillBaseH
+	}
+	gw := quotaWidgetWidth(cfg, h)
 	switch mode {
 	case agentModes[1]: // 上下文长度
 		if h != nil && h.ContextWindow > 0 {
@@ -515,14 +647,42 @@ func agentPillWidth(mode string, h *harness) float32 {
 		return 176
 	case agentModes[3]: // 简化额度
 		if h != nil && h.hasQuotaRing() {
-			return pillPadX*2 + pillIconSize + pillRingGap + pillRingSize
+			return pillPadX*2 + pillIconSize + pillRingGap + gw
 		}
 		return 48
 	case agentModes[4]: // 精简图标
 		return 48
+	case agentModes[6]: // 自定义组合
+		spec := effectivePillSpec(mode, cfg, h)
+		primary, secondary := "", ""
+		if h != nil {
+			primary, secondary = h.specMetrics(spec)
+		}
+		w := pillPadX * 2
+		if spec.Icon {
+			w += pillIconSize + pillIconGap
+		}
+		if spec.Dot {
+			w += pillDotSize + pillDotGap
+		}
+		if primary != "" {
+			w += float32(len([]rune(primary))) * 7.5
+		}
+		if secondary != "" {
+			w += pillSecGap + float32(len([]rune(secondary)))*6.5
+		}
+		if spec.QuotaGraph && gw > 0 {
+			w += pillRingGap + gw
+		}
+		return max(48, w)
 	default: // 状态与用量
-		return 128
+		extra := max(0, gw-pillRingSize)
+		return 128 + extra
 	}
+}
+
+func agentPillWidth(mode string, h *harness) float32 {
+	return agentPillWidthCfg(config{QuotaStyle: quotaStyles[0], StackExpandMode: agentModes[0]}, mode, h)
 }
 
 func (h harness) sourceLabel() string {
@@ -1336,7 +1496,7 @@ func (a *app) monitorHarness() {
 
 			a.stats.observe(sources, now)
 			var alert *alertAction
-			if cfg.AutoExpandAlerts || cfg.NotifyToast || cfg.NotifySound {
+			if cfg.AutoExpandAlerts || cfg.AutoExpandOnDone || cfg.NotifyToast || cfg.NotifySound {
 				alert = a.alerts.evaluate(sources, cfg, now)
 			}
 
@@ -1366,7 +1526,11 @@ func (a *app) monitorHarness() {
 				}
 				// Auto-expand on alert transitions (never steal focus!).
 				if alert != nil && !a.expanded {
-					if cfg.AutoExpandAlerts && (a.bridge == nil || a.bridge.firstPending() == nil) {
+					shouldExpand := cfg.AutoExpandAlerts
+					if alert.kind == "done" {
+						shouldExpand = cfg.AutoExpandOnDone
+					}
+					if shouldExpand && (a.bridge == nil || a.bridge.firstPending() == nil) {
 						a.setExpanded(false, alert.source)
 						a.alerts.markAutoOpen(alert.source, alert.duration, now)
 					}
@@ -1397,14 +1561,149 @@ func (a *app) monitorHarness() {
 		}
 	}()
 }
+func (a *app) islandSurfaceColor(cfg config) ui.Color {
+	op := float32(cfg.PillOpacity)
+	if op <= 0 {
+		op = 1.0
+	}
+	op = clamp32(op, 0.55, 1.0)
+	if cfg.Placement == placements[5] && cfg.TaskbarBgMatch {
+		return ui.Hex("#16161a").Alpha(min(op, 0.88))
+	}
+	return black.Alpha(op)
+}
+
+func (a *app) drawAgentPillContent(p *ui.Painter, h *harness, ico *ui.Bitmap, r ui.Rect, cfg config, mode string, alpha float32, needPulse bool, pulse float32) {
+	cy := r.Y + r.H/2
+	dot := stageColor(h.Stage)
+	spec := effectivePillSpec(mode, cfg, h)
+	primary, secondary := h.specMetrics(spec)
+	showIcon := ico != nil && spec.Icon && alpha > 0.2
+	showDot := spec.Dot
+	showGraph := spec.QuotaGraph && h.hasQuotaRing()
+	gw := quotaWidgetWidth(cfg, h)
+
+	if r.W <= 50 {
+		primary, secondary = "", ""
+		showDot = false
+		showGraph = false
+		showIcon = ico != nil && alpha > 0.2
+	}
+	minGraphW := pillPadX*2 + pillIconSize + pillRingGap + gw - 2
+	if showGraph && r.W < minGraphW {
+		showGraph = false
+	}
+	if showGraph && primary != "" && r.W < minGraphW+28 {
+		secondary = ""
+	}
+	iconOnly := primary == "" && secondary == "" && !showDot && !showGraph
+	px := r.X + pillPadX
+	if iconOnly {
+		if ico != nil && alpha > 0.2 {
+			p.Image(ico, rect(r.X+(r.W-pillIconSize)/2, cy-pillIconSize/2, pillIconSize, pillIconSize), ui.Contain)
+		}
+		if needPulse {
+			p.Fill(rect(r.X+r.W-12, r.Y+5, 6, 6), dot.Alpha((0.65+0.35*pulse)*alpha), 3)
+		}
+		return
+	}
+	if showIcon {
+		p.Image(ico, rect(px, cy-pillIconSize/2, pillIconSize, pillIconSize), ui.Contain)
+		px += pillIconSize + pillIconGap
+	}
+	if showDot {
+		if needPulse {
+			p.Fill(rect(px-2.5, cy-pillDotSize/2-2.5, pillDotSize+5, pillDotSize+5), dot.Alpha(0.28*pulse*alpha), (pillDotSize+5)/2)
+		}
+		p.Fill(rect(px, cy-pillDotSize/2, pillDotSize, pillDotSize), dot.Alpha(alpha), pillDotSize/2)
+		px += pillDotSize + pillDotGap
+	}
+	rightX := r.X + r.W - pillPadX
+	if showGraph {
+		usedW := drawQuotaGraphic(p, rightX, cy, cfg, h, alpha)
+		rightX -= usedW + pillRingGap
+	}
+	if secondary != "" && r.W > 78 {
+		sc := dim.Alpha(alpha)
+		if strings.Contains(secondary, "!") {
+			sc = ui.Hex("#ffbf70").Alpha(alpha)
+		}
+		tw := measure(p, secondary, 10.5)
+		if rightX-tw > px+8 {
+			p.Text(rightX-tw, cy-7, secondary, 10.5, sc)
+			rightX -= tw + pillSecGap
+		}
+	}
+	if primary != "" && rightX > px+4 {
+		tc := white.Alpha(alpha)
+		if spec.Stage {
+			tc = dot.Alpha(alpha)
+		} else if spec.QuotaText && !spec.Context {
+			used := h.mostUsed()
+			if used == nil && h.periodUsage != nil {
+				used = &h.periodUsage.used
+			}
+			tc = quotaColor(used, white).Alpha(alpha)
+		}
+		p.Clip(rect(px, r.Y, max(0, rightX-px), r.H), 0, func() {
+			p.Text(px, cy-8, primary, 11.5, tc)
+		})
+	}
+}
+
+func (a *app) drawStackedCard(p *ui.Painter, h *harness, ico *ui.Bitmap, r ui.Rect, radius float32, depth int, isFront, anyAlert bool, alertColor ui.Color, overflow int, pulse float32, cfg config) {
+	if h == nil || r.W <= 1 || r.H <= 1 {
+		return
+	}
+	rad := min(r.H/2, radius)
+	sc := float32(max(0.84, 1.0-0.05*float32(depth)))
+	cx, cy := r.X+r.W/2, r.Y+r.H/2
+	bg := a.islandSurfaceColor(cfg)
+	if depth > 0 {
+		bg = bg.MixOklab(ui.Hex("#1e1e24"), min(0.45, float32(depth)*0.16))
+	}
+	p.Transform(ui.Scaling(sc, sc), cx, cy, func() {
+		if depth < 3 {
+			p.Shadow(r, rad, -1, 1, 6, 0, ui.RGBA(0, 0, 0, 0.36))
+		}
+		p.Fill(r, bg, rad)
+		borderCol := white.Alpha(0.16)
+		if isFront && anyAlert {
+			borderCol = alertColor.Alpha(0.55 + 0.35*pulse)
+		}
+		p.Stroke(r, borderCol, rad, 1.4)
+		iconSz := min(r.W, r.H) * 0.50
+		if ico != nil {
+			p.Image(ico, rect(cx-iconSz/2, cy-iconSz/2, iconSz, iconSz), ui.Contain)
+		}
+		if isFront && anyAlert {
+			p.Fill(rect(r.X+r.W-9, r.Y+2, 7, 7), alertColor.Alpha(0.75+0.25*pulse), 3.5)
+			p.Stroke(rect(r.X+r.W-9, r.Y+2, 7, 7), black, 3.5, 1)
+		}
+		if isFront && overflow > 0 {
+			badge := fmt.Sprintf("+%d", overflow)
+			bw := measure(p, badge, 8.5) + 6
+			br := rect(r.X+r.W-bw+4, r.Y+r.H-12, bw, 12)
+			p.Fill(br, ui.Hex("#27272d"), 6)
+			p.Stroke(br, white.Alpha(0.18), 6, 0.8)
+			p.Text(br.X+3, br.Y+0.8, badge, 8.5, white)
+		}
+	})
+}
+
 func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph float32, mode string) []agentActionHit {
 	if h == nil || r.W <= 1 || r.H <= 1 {
 		return nil
 	}
 	var hits []agentActionHit
 	now := time.Now()
+	cfg := a.layout()
 	rad := min(r.H/2, radius)
-	p.Fill(r, black, rad)
+	bg := a.islandSurfaceColor(cfg)
+	p.Fill(r, bg, rad)
+	if cfg.Placement == placements[5] && cfg.TaskbarBgMatch && morph < 0.7 {
+		p.Stroke(r, white.Alpha(0.11), rad, 1)
+	}
 	var pending *pendingApproval
 	if a.bridge != nil {
 		pending = a.bridge.pendingFor(h.Source)
@@ -1422,66 +1721,7 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph floa
 		// Compact pill layer (fades out as morph increases).
 		if morph < 0.7 {
 			alpha := max(0, min(1, 1-morph/0.55))
-			cy := r.Y + r.H/2
-			showDot := mode == agentModes[0]
-			showRing := (mode == agentModes[0] || mode == agentModes[3]) && h.hasQuotaRing()
-			primary, secondary := h.pillMetrics(mode)
-			if r.W <= 50 {
-				primary, secondary = "", ""
-			}
-			minRingW := pillPadX*2 + pillIconSize + pillRingGap + pillRingSize - 2
-			if mode == agentModes[0] && r.W <= 60 || mode == agentModes[3] && r.W < minRingW {
-				showRing = false
-			}
-			iconOnly := primary == "" && secondary == "" && !showDot && !showRing
-			px := r.X + pillPadX
-			if iconOnly {
-				if ico != nil && alpha > 0.2 {
-					p.Image(ico, rect(r.X+(r.W-pillIconSize)/2, cy-pillIconSize/2, pillIconSize, pillIconSize), ui.Contain)
-				}
-				if needPulse {
-					p.Fill(rect(r.X+r.W-12, r.Y+5, 6, 6), dot.Alpha((0.65+0.35*pulse)*alpha), 3)
-				}
-			} else {
-				if ico != nil && alpha > 0.2 {
-					p.Image(ico, rect(px, cy-pillIconSize/2, pillIconSize, pillIconSize), ui.Contain)
-					px += pillIconSize + pillIconGap
-				}
-				if showDot {
-					if needPulse {
-						p.Fill(rect(px-2.5, cy-pillDotSize/2-2.5, pillDotSize+5, pillDotSize+5), dot.Alpha(0.28*pulse*alpha), (pillDotSize+5)/2)
-					}
-					p.Fill(rect(px, cy-pillDotSize/2, pillDotSize, pillDotSize), dot.Alpha(alpha), pillDotSize/2)
-					px += pillDotSize + pillDotGap
-				}
-				if primary != "" {
-					tc := white.Alpha(alpha)
-					if mode == agentModes[0] {
-						tc = dot.Alpha(alpha)
-					} else if mode == agentModes[2] {
-						used := h.mostUsed()
-						if used == nil && h.periodUsage != nil {
-							used = &h.periodUsage.used
-						}
-						tc = quotaColor(used, white).Alpha(alpha)
-					}
-					p.Text(px, cy-8, primary, 11.5, tc)
-				}
-				rightX := r.X + r.W - pillPadX
-				if showRing {
-					ringCX := rightX - pillRingSize/2
-					drawQuotaRing(p, ringCX, cy, pillRingRadius, h, alpha)
-					rightX -= pillRingSize + pillRingGap
-				}
-				if secondary != "" && r.W > 78 {
-					sc := dim.Alpha(alpha)
-					if strings.Contains(secondary, "!") {
-						sc = ui.Hex("#ffbf70").Alpha(alpha)
-					}
-					tw := measure(p, secondary, 10.5)
-					p.Text(rightX-tw, cy-7, secondary, 10.5, sc)
-				}
-			}
+			a.drawAgentPillContent(p, h, ico, r, cfg, mode, alpha, needPulse, pulse)
 		}
 
 		// Expanded card layer (fades in as morph approaches 1).
@@ -1607,10 +1847,10 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph floa
 
 				// Right-aligned Allow / Deny / Original Window translucent glass pills.
 				btnDefs := []struct {
-					kind, label               string
-					bg, hoverBg, border, fg   ui.Color
-					hoverBorder               ui.Color
-					w                         float32
+					kind, label             string
+					bg, hoverBg, border, fg ui.Color
+					hoverBorder             ui.Color
+					w                       float32
 				}{
 					{"allow", "允许", ui.Hex("#34d399").Alpha(0.14), ui.Hex("#34d399").Alpha(0.24), ui.Hex("#34d399").Alpha(0.28), ui.Hex("#86f3ca"), ui.Hex("#34d399").Alpha(0.46), 46},
 					{"deny", "拒绝", ui.Hex("#f87171").Alpha(0.13), ui.Hex("#f87171").Alpha(0.22), ui.Hex("#f87171").Alpha(0.26), ui.Hex("#fca5a5"), ui.Hex("#f87171").Alpha(0.44), 46},
@@ -1706,7 +1946,14 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph floa
 			}
 			p.Text(x, y, ctxStr, 10.5, ui.Hex("#a8a8b2").Alpha(alpha))
 
-			if h.desktop() && !h.hasQuota() {
+			if h.Source == sourceGrok && h.Quota5hUsed == nil && h.QuotaWeekUsed != nil {
+				info := "周剩余 " + remainingPct(h.QuotaWeekUsed)
+				if cd := formatResetCountdown(h.QuotaWeekReset, now); cd != "" {
+					info += " (" + cd + ")"
+				}
+				p.Text(rightEdge-measure(p, info, 10.5), y, info, 10.5, quotaColor(h.QuotaWeekUsed, dim).Alpha(alpha))
+				y += 20
+			} else if h.desktop() && !h.hasQuota() {
 				info := h.periodLabel()
 				if h.periodUsage != nil && h.periodUsage.reset > 0 {
 					if cd := formatResetCountdown(h.periodUsage.reset, now); cd != "" {

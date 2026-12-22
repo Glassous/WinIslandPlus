@@ -210,15 +210,27 @@ func (d *desktopSession) snapshot(ctx context.Context, now time.Time) harness {
 	case sourceTrae:
 		d.tail.pump(d.traeEvent)
 	case sourceGrok:
-		// state.vscdb changes with every edit. Do not use its mtime as a login
-		// change signal or it would defeat the account polling interval.
-		q := d.quota.poll(ctx, now, d.db, 2*time.Minute, fetchGrokQuota)
+		q := d.grokQuota(ctx, now)
 		d.state.periodUsage = q.period
 		d.state.quotaWindows = q.quotaWindows
+		d.state.PlanType = q.PlanType
 	case sourceOpenCode, sourceZCode:
 		// State already refreshed in scan() via read-only SQLite.
 	}
 	return snapshotHarness(d.state, d.tail.mtime, now)
+}
+
+func (d *desktopSession) grokQuota(ctx context.Context, now time.Time) quotaSnapshot {
+	const interval = 2 * time.Minute
+	path := grokAuthPath(d.home)
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		return d.quota.refresh(ctx, now, path, interval, fetchGrokBilling)
+	}
+	if !d.quota.modified.IsZero() {
+		d.quota = quotaPoller{}
+	}
+	// The editor database changes with every edit. Its mtime isn't a login signal.
+	return d.quota.poll(ctx, now, d.db, interval, fetchGrokQuota)
 }
 
 func (d *desktopSession) first(id string) bool {
@@ -353,14 +365,14 @@ func (d *desktopSession) workBuddyEvent(line []byte) {
 
 func (d *desktopSession) qoderEvent(line []byte) {
 	var e struct {
-		Type, Subtype, UUID, Model       string
-		SessionID, Cwd, GitBranch        string
-		CustomTitle, ReasoningEffort     string
-		PermissionMode                   string
-		Timestamp                        json.RawMessage
-		ContextWindow                    int64
-		IsSidechain                      bool
-		Message                          struct {
+		Type, Subtype, UUID, Model   string
+		SessionID, Cwd, GitBranch    string
+		CustomTitle, ReasoningEffort string
+		PermissionMode               string
+		Timestamp                    json.RawMessage
+		ContextWindow                int64
+		IsSidechain                  bool
+		Message                      struct {
 			Model   string
 			Stop    string `json:"stop_reason"`
 			Usage   *desktopUsage

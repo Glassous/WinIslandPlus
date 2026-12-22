@@ -66,7 +66,8 @@ func (a *app) prepare() {
 	h := a.win.NativeHandle()
 	const exstyle = ^uintptr(19)
 	style, _, _ := getStyle.Call(h, exstyle)
-	setStyle.Call(h, exstyle, style|0x08000000) // WS_EX_NOACTIVATE
+	// WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW keeps overlay out of Alt+Tab and aligned with Shell_TrayWnd band semantics.
+	setStyle.Call(h, exstyle, style|0x08000000|0x00000080)
 	none := uint32(0xfffffffe)
 	windows.DwmSetWindowAttribute(windows.HWND(h), 34, unsafe.Pointer(&none), 4)
 }
@@ -102,6 +103,7 @@ func (a *app) shape() {
 		}
 	}
 	addShape(a.region, a.regionRadius)
+	addShape(a.fpsRegion, a.fpsRadius)
 	for i := range a.agentRegions {
 		var rad float32
 		if i < len(a.agentRadii) {
@@ -110,7 +112,8 @@ func (a *app) shape() {
 		addShape(a.agentRegions[i], rad)
 	}
 	if region != 0 {
-		if ok, _, _ := setRegion.Call(h, region, 1); ok == 0 {
+		// bRedraw = 0 avoids synchronous GDI erase flicker on D2D/DirectComposition overlays.
+		if ok, _, _ := setRegion.Call(h, region, 0); ok == 0 {
 			freeRegion.Call(region)
 		}
 	}
