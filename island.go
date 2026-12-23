@@ -71,10 +71,11 @@ func (a *app) input(box ui.Element) {
 	}
 	onAgent := hitAgent != "" || hitStack
 	onCaption := over && a.captionRect.W > 0 && a.captionRect.Contains(px, py)
+	onMiniWin := over && a.miniWinRect.W > 0 && a.miniWinRect.Contains(px, py)
 	x := px - a.frame.X
 	y := py - a.frame.Y
 	pressed, clicked, right := box.Pressed(), box.Clicked(), box.RightClicked()
-	if inside || onAgent || onCaption {
+	if inside || onAgent || onCaption || onMiniWin {
 		a.lastAction = time.Now()
 	}
 	if a.expanded && inside {
@@ -121,8 +122,23 @@ func (a *app) input(box ui.Element) {
 		}
 	}
 	a.captionHover = hitCapKind
+	// Hit-test interactive buttons inside the expanded mini-window control card.
+	var hitMiniWin *miniWinActionHit
+	if over && a.miniWinOpen {
+		for i := range a.miniWinHits {
+			if a.miniWinHits[i].rect.Contains(px, py) {
+				hitMiniWin = &a.miniWinHits[i]
+				break
+			}
+		}
+	}
+	if hitMiniWin != nil {
+		a.miniWinHover = miniWinHitKey(*hitMiniWin)
+	} else {
+		a.miniWinHover = ""
+	}
 	// Block right-click inside any island; never open settings on right-click.
-	if right && (inside || onAgent || onCaption) {
+	if right && (inside || onAgent || onCaption || onMiniWin) {
 		return
 	}
 	if a.seeking || pressed && inside && a.expanded && y >= 86 && y < 115 && a.track.duration > 0 {
@@ -133,7 +149,7 @@ func (a *app) input(box ui.Element) {
 		a.seeking = pressed
 		return
 	}
-	if a.dragIsland(pressed, inside || onAgent || onCaption || (over && a.fpsRect.W > 0 && a.fpsRect.Contains(px, py))) {
+	if a.dragIsland(pressed, inside || onAgent || onCaption || onMiniWin || (over && a.fpsRect.W > 0 && a.fpsRect.Contains(px, py))) {
 		return
 	}
 	if clicked && hitAction != nil {
@@ -144,8 +160,16 @@ func (a *app) input(box ui.Element) {
 		a.handleCaptionAction(hitCapKind)
 		return
 	}
+	if clicked && hitMiniWin != nil {
+		a.handleMiniWinAction(*hitMiniWin)
+		return
+	}
 	if clicked && onCaption {
 		a.setCaptionExpanded(!a.captionOpen)
+		return
+	}
+	if clicked && onMiniWin {
+		a.setMiniWinExpanded(!a.miniWinOpen)
 		return
 	}
 	if clicked && hitStack {
@@ -292,7 +316,7 @@ func (a *app) island(c *ui.Context) {
 
 	// Prompt idle auto-collapse even when paused or when no media events arrive.
 	hasPending := a.bridge != nil && a.openSource != "" && a.bridge.pendingFor(a.openSource) != nil
-	if a.cfg.IdleCollapse && (a.expanded || a.openSource != "" || a.captionOpen) && !a.lastAction.IsZero() && !a.seeking && a.drag == nil && !hasPending {
+	if a.cfg.IdleCollapse && (a.expanded || a.openSource != "" || a.captionOpen || a.miniWinOpen) && !a.lastAction.IsZero() && !a.seeking && a.drag == nil && !hasPending {
 		if time.Since(a.lastAction).Seconds() > a.cfg.IdleSeconds {
 			a.setExpanded(false, "")
 		} else {
@@ -349,7 +373,12 @@ func (a *app) island(c *ui.Context) {
 		cw, _ := c.MeasureText(8192, ui.Span{Text: capText, Size: 12.5})
 		capPillW = max(captionPillMinW, min(float32(cfg.CaptionMaxWidth), cw+28))
 	}
-	tgt := a.computeTargetsMultiWithCaption(cfg, base, lyricPillW, a.expanded, a.openSource, sources, agentWidths, fpsPillW, showCaption, capPillW, a.captionOpen, forceCover)
+	showMiniWin := a.shouldShowMiniWin(cfg)
+	var miniWinPillW float32
+	if showMiniWin {
+		miniWinPillW = a.miniWinPillWidth(base / 2)
+	}
+	tgt := a.computeTargetsAll(cfg, base, lyricPillW, a.expanded, a.openSource, sources, agentWidths, fpsPillW, showCaption, capPillW, a.captionOpen, forceCover, showMiniWin, miniWinPillW, a.miniWinOpen)
 	a.stackActive = tgt.stacked
 	a.stackBounds = tgt.stackBounds
 	const morphDur = 260 * time.Millisecond
@@ -427,6 +456,9 @@ func (a *app) island(c *ui.Context) {
 			anyAgentPulse = true
 		}
 	}
+	if showMiniWin && a.miniWins != nil && a.miniWins.anyAudible() {
+		anyAgentPulse = true
+	}
 	animGlow := a.expanded && glowActive && (playing || (playAnim > 0.01 && playAnim < 0.99))
 	if (playing && (a.expanded || cfg.Style == styles[0])) || fading || animGlow || anyAgentPulse ||
 		time.Since(a.prevClick) < 260*time.Millisecond || time.Since(a.nextClick) < 260*time.Millisecond {
@@ -452,9 +484,21 @@ func (a *app) island(c *ui.Context) {
 		capRect = rect(cx, cy, cw, ch)
 	}
 
+	var mwRect ui.Rect
+	var mwRad, mwMorph float32
+	if showMiniWin {
+		mwx := box.Animate("mwx", tgt.miniWin.X, morphDur)
+		mwy := box.Animate("mwy", tgt.miniWin.Y, morphDur)
+		mww := box.Animate("mww", tgt.miniWin.W, morphDur)
+		mwh := box.Animate("mwh", tgt.miniWin.H, morphDur)
+		mwRad = box.Animate("mwr", tgt.miniWinRad, morphDur)
+		mwMorph = box.Animate("mwm", tgt.miniWinMorph, morphDur)
+		mwRect = rect(mwx, mwy, mww, mwh)
+	}
+
 	mediaRect := rect(mx, my, mw, mh)
 	rad := min(mediaRect.H/2, mr)
-	a.applyShapes(mediaRect, agentRects, fpsRect, capRect)
+	a.applyShapes(mediaRect, agentRects, fpsRect, capRect, mwRect)
 
 	hasMsg := now.Before(a.expires)
 	lyric := v.Text
@@ -546,6 +590,11 @@ func (a *app) island(c *ui.Context) {
 			a.captionHits = a.drawCaption(p, capRect, min(capRect.H/2, capRad), capMorph, cfg, now)
 		} else {
 			a.captionHits = nil
+		}
+		if showMiniWin && mwRect.W > 8 && mwRect.H > 8 {
+			a.miniWinHits = a.drawMiniWinIsland(p, mwRect, min(mwRect.H/2, mwRad), mwMorph, cfg, now)
+		} else {
+			a.miniWinHits = nil
 		}
 		if mediaRect.W <= 1 || mediaRect.H <= 1 {
 			return

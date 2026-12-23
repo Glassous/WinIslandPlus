@@ -86,6 +86,10 @@ type islandTargets struct {
 	captionRad    float32
 	captionMorph  float32
 	captionShow   bool
+	miniWin       ui.Rect
+	miniWinRad    float32
+	miniWinMorph  float32
+	miniWinShow   bool
 	stacked       bool
 	stackOrder    []int // back-to-front draw order
 	stackOverflow int
@@ -207,6 +211,25 @@ func (a *app) computeTargetsMultiWithCaption(
 	captionOpen bool,
 	forceCoverOnly bool,
 ) islandTargets {
+	return a.computeTargetsAll(cfg, base, lyricPillW, expanded, openSource, sources, agentWidths, fpsPillW, showCaption, captionPillW, captionOpen, forceCoverOnly, false, 0, false)
+}
+
+func (a *app) computeTargetsAll(
+	cfg config,
+	base, lyricPillW float32,
+	expanded bool,
+	openSource string,
+	sources []*harness,
+	agentWidths []float32,
+	fpsPillW float32,
+	showCaption bool,
+	captionPillW float32,
+	captionOpen bool,
+	forceCoverOnly bool,
+	showMiniWin bool,
+	miniWinPillW float32,
+	miniWinOpen bool,
+) islandTargets {
 	pillH := base / 2
 	pillR := pillH / 2
 	gap := float32(cfg.PillGap)
@@ -227,7 +250,13 @@ func (a *app) computeTargetsMultiWithCaption(
 		}
 		captionPillW = clamp32(captionPillW, captionPillMinW, maxCW)
 	}
-	anyOpen := (expanded && hasMedia) || openSource != "" || captionOpen
+	if !showMiniWin {
+		miniWinOpen = false
+		miniWinPillW = 0
+	} else if miniWinPillW < pillH {
+		miniWinPillW = pillH
+	}
+	anyOpen := (expanded && hasMedia) || openSource != "" || captionOpen || miniWinOpen
 
 	edgePad := edgeMargin
 	maxRowW := float32(width) - 2*edgeMargin
@@ -349,6 +378,12 @@ func (a *app) computeTargetsMultiWithCaption(
 		}
 		pillRowW += captionPillW
 	}
+	if showMiniWin && !miniWinOpen {
+		if pillRowW > 0 {
+			pillRowW += gap
+		}
+		pillRowW += miniWinPillW
+	}
 
 	// Lyrics already scroll inside their clip. Give them the remaining width
 	// before reducing any agent, so each new line keeps the same AI layout.
@@ -369,6 +404,9 @@ func (a *app) computeTargetsMultiWithCaption(
 		gaps++
 	}
 	if showCaption && !captionOpen {
+		gaps++
+	}
+	if showMiniWin && !miniWinOpen {
 		gaps++
 	}
 	if pillRowW > maxRowW && gaps > 0 {
@@ -424,12 +462,19 @@ func (a *app) computeTargetsMultiWithCaption(
 		captionPillW -= cut
 		pillRowW -= cut
 	}
+	if showMiniWin && !miniWinOpen && pillRowW > maxRowW && miniWinPillW > pillH {
+		cut := min(pillRowW-maxRowW, miniWinPillW-pillH)
+		miniWinPillW -= cut
+		pillRowW -= cut
+	}
 
 	refW := pillRowW
 	if openIdx >= 0 {
 		refW = max(refW, agentCardWidth)
 	} else if captionOpen {
 		refW = max(refW, captionCardWidth)
+	} else if miniWinOpen {
+		refW = max(refW, miniWinCardWidth)
 	} else if anyOpen {
 		refW = max(refW, cardWidth)
 	}
@@ -443,6 +488,7 @@ func (a *app) computeTargetsMultiWithCaption(
 		agentRads:     make([]float32, nAgents),
 		agentMorphs:   make([]float32, nAgents),
 		captionShow:   showCaption,
+		miniWinShow:   showMiniWin,
 		stacked:       stacked,
 		stackOrder:    order,
 		stackOverflow: stackOverflow,
@@ -516,6 +562,14 @@ func (a *app) computeTargetsMultiWithCaption(
 		out.caption = rect(curX, rowY, captionPillW, pillH)
 		out.captionRad = pillR
 		out.captionMorph = 0
+		curX += captionPillW + gap
+	}
+
+	if showMiniWin && !miniWinOpen {
+		wrap(miniWinPillW)
+		out.miniWin = rect(curX, rowY, miniWinPillW, pillH)
+		out.miniWinRad = pillR
+		out.miniWinMorph = 0
 	}
 
 	// Place expanded media card.
@@ -547,6 +601,26 @@ func (a *app) computeTargetsMultiWithCaption(
 		out.caption = rect(cx, cy, cw, ch)
 		out.captionRad = 22
 		out.captionMorph = 1
+	}
+
+	// Place expanded mini-window control card.
+	if showMiniWin && miniWinOpen {
+		mw := miniWinCardWidth
+		mh := a.miniWinCardHeight()
+		mx := clampX(center-mw/2, mw)
+		if taskbarMode {
+			mx = 6
+		}
+		my := cardY
+		if bottom {
+			mh = min(mh, rowY-rowGap-4)
+			my = rowY - rowGap - mh
+		} else {
+			mh = min(mh, height-my-4)
+		}
+		out.miniWin = rect(mx, my, mw, mh)
+		out.miniWinRad = 22
+		out.miniWinMorph = 1
 	}
 
 	// Place expanded agent card.
@@ -617,21 +691,22 @@ func appendPillInput(out []mygo.Rectangle, r mygo.Rectangle) []mygo.Rectangle {
 
 // Update hit testing without changing the visible HWND region. SetWindowRgn
 // also clips the composited frame, which can lag a moving pill by one frame.
-func (a *app) applyShapes(mediaRect ui.Rect, agentRects []ui.Rect, fpsRect, captionRect ui.Rect) {
-	a.frame, a.agentRects, a.fpsRect, a.captionRect = mediaRect, agentRects, fpsRect, captionRect
-	hit, fps, capReg := boxRegion(mediaRect), boxRegion(fpsRect), boxRegion(captionRect)
+func (a *app) applyShapes(mediaRect ui.Rect, agentRects []ui.Rect, fpsRect, captionRect, miniWinRect ui.Rect) {
+	a.frame, a.agentRects, a.fpsRect, a.captionRect, a.miniWinRect = mediaRect, agentRects, fpsRect, captionRect, miniWinRect
+	hit, fps, capReg, mwReg := boxRegion(mediaRect), boxRegion(fpsRect), boxRegion(captionRect), boxRegion(miniWinRect)
 	regs := make([]mygo.Rectangle, len(agentRects))
 	for i, r := range agentRects {
 		regs[i] = boxRegion(r)
 	}
-	if a.win == nil || (a.region == hit && a.fpsRegion == fps && a.captionRegion == capReg && slices.Equal(regs, a.agentRegions)) {
+	if a.win == nil || (a.region == hit && a.fpsRegion == fps && a.captionRegion == capReg && a.miniWinRegion == mwReg && slices.Equal(regs, a.agentRegions)) {
 		return
 	}
-	a.region, a.fpsRegion, a.captionRegion, a.agentRegions = hit, fps, capReg, regs
-	input := make([]mygo.Rectangle, 0, 24*(3+len(regs)))
+	a.region, a.fpsRegion, a.captionRegion, a.miniWinRegion, a.agentRegions = hit, fps, capReg, mwReg, regs
+	input := make([]mygo.Rectangle, 0, 24*(4+len(regs)))
 	input = appendPillInput(input, hit)
 	input = appendPillInput(input, fps)
 	input = appendPillInput(input, capReg)
+	input = appendPillInput(input, mwReg)
 	for _, r := range regs {
 		input = appendPillInput(input, r)
 	}

@@ -178,6 +178,14 @@ type config struct {
 	CaptionTranslateModel                                                        string
 	CaptionTargetLang                                                            string
 	CaptionCustomPrompt                                                          string
+	MiniWinEnabled                                                               bool
+	MiniWinInit                                                                  bool
+	MiniWinDefaultRatio                                                          string
+	MiniWinDefaultSize                                                           string
+	MiniWinDefaultTopmost                                                        bool
+	MiniWinDefaultUAMode                                                         string
+	MiniWinSearchEngine                                                          string
+	MiniWinQuickSites                                                            []miniWinSite
 	Offset                                                                       map[string]int
 }
 
@@ -270,6 +278,14 @@ func defaultConfig() config {
 		CaptionSTTModel:          "whisper-1",
 		CaptionTranslateEnabled:  false,
 		CaptionTargetLang:        captionTargetLangs[0],
+		MiniWinEnabled:           true,
+		MiniWinInit:              true,
+		MiniWinDefaultRatio:      miniRatioPresets[0].ID,
+		MiniWinDefaultSize:       miniSizeTiers[1],
+		MiniWinDefaultTopmost:    true,
+		MiniWinDefaultUAMode:     miniUAModes[0],
+		MiniWinSearchEngine:      miniSearchEngines[0],
+		MiniWinQuickSites:        defaultMiniWinSites(),
 		Offset:                   map[string]int{},
 	}
 }
@@ -418,6 +434,24 @@ func normalizeConfig(cfg *config) {
 	if !containsStr(captionTargetLangs, cfg.CaptionTargetLang) {
 		cfg.CaptionTargetLang = captionTargetLangs[0]
 	}
+	if !cfg.MiniWinInit {
+		cfg.MiniWinEnabled = true
+		cfg.MiniWinDefaultTopmost = true
+		cfg.MiniWinInit = true
+	}
+	cfg.MiniWinDefaultRatio = miniRatioPresetByID(cfg.MiniWinDefaultRatio).ID
+	if !containsStr(miniSizeTiers, cfg.MiniWinDefaultSize) {
+		cfg.MiniWinDefaultSize = miniSizeTiers[1]
+	}
+	if !containsStr(miniUAModes, cfg.MiniWinDefaultUAMode) {
+		cfg.MiniWinDefaultUAMode = miniUAModes[0]
+	}
+	if !containsStr(miniSearchEngines, cfg.MiniWinSearchEngine) {
+		cfg.MiniWinSearchEngine = miniSearchEngines[0]
+	}
+	if len(cfg.MiniWinQuickSites) == 0 {
+		cfg.MiniWinQuickSites = defaultMiniWinSites()
+	}
 }
 
 func load() (config, error) {
@@ -432,6 +466,7 @@ func load() (config, error) {
 		// Unmarshal leaves missing keys untouched. Do not let the new
 		// default marker skip timing migration for existing installations.
 		cfg.CaptionPerfV3 = false
+		cfg.MiniWinInit = false
 		e = json.Unmarshal(b, &cfg)
 	}
 	normalizeConfig(&cfg)
@@ -541,8 +576,11 @@ type draft struct {
 	page           string
 	previewUnstack bool
 	fsBoxRect      ui.Rect
-	capTestBusy    bool
-	capTestResult  string
+	capTestBusy     bool
+	capTestResult   string
+	miniNewName     string
+	miniNewURL      string
+	miniClearStatus string
 }
 
 func (a *app) openSettings() {
@@ -553,6 +591,7 @@ func (a *app) openSettings() {
 	}
 	on, err := startup()
 	d := &draft{cfg: a.cfg, auto: on, wasAuto: on, page: "home"}
+	d.cfg.MiniWinQuickSites = append([]miniWinSite(nil), a.cfg.MiniWinQuickSites...)
 	a.draft = d
 	a.visibility()
 	a.updateClickThrough()
@@ -630,6 +669,9 @@ func (a *app) save(d *draft) error {
 	}
 	if !a.cfg.CaptionEnabled {
 		a.setCaptionExpanded(false)
+	}
+	if !a.shouldShowMiniWin(a.cfg) {
+		a.setMiniWinExpanded(false)
 	}
 	if bridgeChanged && a.bridge != nil {
 		if a.cfg.HookBridgeEnabled {
@@ -724,6 +766,8 @@ func pageTitle(page string) string {
 		return "歌词与媒体"
 	case "captions":
 		return "实时字幕"
+	case "miniwin":
+		return "小窗模式"
 	case "stats":
 		return "今日统计与数据"
 	default:
@@ -797,6 +841,8 @@ func (a *app) preferences(c *ui.Context, d *draft) {
 					a.renderLyricsPage(c, d, th, t)
 				case "captions":
 					a.renderCaptionsPage(c, d, th)
+				case "miniwin":
+					a.renderMiniWinPage(c, d, th)
 				case "stats":
 					a.renderStatsPage(c, d, th)
 				default:

@@ -46,6 +46,12 @@ type app struct {
 	captionOpen       bool
 	captionShowTrans  bool
 	captionSaveError  string
+	miniWins          *miniWinManager
+	miniWinOpen       bool
+	miniWinRect       ui.Rect
+	miniWinRegion     mygo.Rectangle
+	miniWinHits       []miniWinActionHit
+	miniWinHover      string
 	taskbar           taskbarSlot
 	pendingTaskbar    taskbarSlot
 	systemLight       bool
@@ -151,12 +157,13 @@ func (a *app) setExpanded(mediaOpen bool, openSource string) {
 		openSource = ""
 	}
 	prevSource := a.openSource
-	wasOpen := a.expanded || prevSource != "" || a.captionOpen
+	wasOpen := a.expanded || prevSource != "" || a.captionOpen || a.miniWinOpen
 	nowOpen := mediaOpen || openSource != ""
 	a.expanded = mediaOpen
 	a.openSource = openSource
 	a.dshOpen = openSource != ""
 	a.captionOpen = false
+	a.miniWinOpen = false
 	if !nowOpen {
 		a.stackOpen = false
 	}
@@ -168,6 +175,7 @@ func (a *app) setExpanded(mediaOpen bool, openSource string) {
 		a.pressBtn = 0
 		a.hoverHit = ""
 		a.captionHover = ""
+		a.miniWinHover = ""
 		a.sessionsMenuOpen = ""
 		a.stopOutsideWatch()
 	} else if nowOpen {
@@ -185,21 +193,52 @@ func (a *app) setCaptionExpanded(open bool) {
 	if open && !a.shouldShowCaption(a.layout()) {
 		open = false
 	}
-	wasOpen := a.expanded || a.openSource != "" || a.captionOpen
+	wasOpen := a.expanded || a.openSource != "" || a.captionOpen || a.miniWinOpen
 	if open {
 		a.expanded = false
 		a.openSource = ""
 		a.dshOpen = false
+		a.miniWinOpen = false
 		a.stackOpen = false
 		a.sessionsMenuOpen = ""
 	}
 	a.captionOpen = open
-	nowOpen := a.expanded || a.openSource != "" || a.captionOpen
+	nowOpen := a.expanded || a.openSource != "" || a.captionOpen || a.miniWinOpen
 	if nowOpen && !wasOpen {
 		a.lastAction = time.Now()
 		a.startOutsideWatch()
 	} else if !nowOpen && wasOpen {
 		a.captionHover = ""
+		a.miniWinHover = ""
+		a.stopOutsideWatch()
+	} else if nowOpen {
+		a.lastAction = time.Now()
+	}
+	if a.win != nil {
+		a.win.Invalidate()
+	}
+}
+
+func (a *app) setMiniWinExpanded(open bool) {
+	if open && !a.shouldShowMiniWin(a.layout()) {
+		open = false
+	}
+	wasOpen := a.expanded || a.openSource != "" || a.captionOpen || a.miniWinOpen
+	if open {
+		a.expanded = false
+		a.openSource = ""
+		a.dshOpen = false
+		a.captionOpen = false
+		a.stackOpen = false
+		a.sessionsMenuOpen = ""
+	}
+	a.miniWinOpen = open
+	nowOpen := a.expanded || a.openSource != "" || a.captionOpen || a.miniWinOpen
+	if nowOpen && !wasOpen {
+		a.lastAction = time.Now()
+		a.startOutsideWatch()
+	} else if !nowOpen && wasOpen {
+		a.miniWinHover = ""
 		a.stopOutsideWatch()
 	} else if nowOpen {
 		a.lastAction = time.Now()
@@ -229,11 +268,11 @@ func (a *app) startOutsideWatch() {
 					continue
 				}
 				a.win.Update(func() {
-					if ctx.Err() != nil || (!a.expanded && a.openSource == "" && !a.stackOpen && !a.captionOpen) || a.seeking || a.drag != nil {
+					if ctx.Err() != nil || (!a.expanded && a.openSource == "" && !a.stackOpen && !a.captionOpen && !a.miniWinOpen) || a.seeking || a.drag != nil {
 						return
 					}
-					rects := make([]mygo.Rectangle, 0, 3+len(a.agentRegions))
-					rects = append(rects, a.region, a.fpsRegion, a.captionRegion)
+					rects := make([]mygo.Rectangle, 0, 4+len(a.agentRegions))
+					rects = append(rects, a.region, a.fpsRegion, a.captionRegion, a.miniWinRegion)
 					rects = append(rects, a.agentRegions...)
 					if cursorOutsideRects(a.win.NativeHandle(), rects) {
 						a.setExpanded(false, "")
@@ -288,10 +327,13 @@ func (a *app) visibility() {
 	if a.captionOpen && !a.shouldShowCaption(a.layout()) {
 		a.setCaptionExpanded(false)
 	}
+	if a.miniWinOpen && !a.shouldShowMiniWin(a.layout()) {
+		a.setMiniWinExpanded(false)
+	}
 	if a.expanded && !a.showMedia() {
 		a.setExpanded(false, "")
 	}
-	hidden := !a.showMedia() && len(a.sources) == 0 && a.dsh == nil && !shouldShowFPS(a.layout(), a.fsInfo.Active)
+	hidden := !a.showMedia() && len(a.sources) == 0 && a.dsh == nil && !shouldShowFPS(a.layout(), a.fsInfo.Active) && !a.shouldShowMiniWin(a.layout())
 	if hidden == a.hidden {
 		return
 	}
@@ -532,6 +574,11 @@ func (a *app) tray() error {
 	}
 	tray, e := mygo.NewTray(mygo.TrayOptions{ID: appName, Icon: icon, ToolTip: "WinIslandPlus · MyGo", Menu: mygo.NewMenu([]*mygo.MenuItem{
 		item("打开设置", a.openSettings),
+		item("新建网页小窗", func() {
+			if a.miniWins != nil {
+				a.miniWins.openNewLauncher()
+			}
+		}),
 		item("实时字幕：开/关", func() {
 			a.cfg.CaptionEnabled = !a.cfg.CaptionEnabled
 			if a.draft != nil {
@@ -552,6 +599,9 @@ func (a *app) tray() error {
 			}
 		}),
 		item("退出 WinIslandPlus", func() {
+			if a.miniWins != nil {
+				a.miniWins.closeAllImmediate()
+			}
 			if a.captions != nil {
 				a.captions.stop()
 			}
@@ -655,6 +705,8 @@ func main() {
 	a.captionShowTrans = a.cfg.CaptionTranslateEnabled
 	a.captions = newCaptionManager(a)
 	defer a.captions.stop()
+	a.miniWins = newMiniWinManager(a)
+	defer a.miniWins.closeAllImmediate()
 	logo, _, _ := image.Decode(bytes.NewReader(icon))
 	a.logo = ui.NewBitmap(logo)
 	a.cover = a.logo

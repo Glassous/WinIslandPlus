@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -130,6 +131,15 @@ func (a *app) renderSettingsHome(c *ui.Context, d *draft, th settingsTheme) {
 			}
 		}
 		navRow("CC", "实时字幕", "原生 / 本地模型 / API 接口与可选单层翻译", captionSummary, "captions")
+		divider()
+		miniSummary := "已关闭"
+		if d.cfg.MiniWinEnabled {
+			miniSummary = d.cfg.MiniWinDefaultRatio + " · " + d.cfg.MiniWinDefaultSize
+			if a.miniWins != nil && a.miniWins.count() > 0 {
+				miniSummary = fmt.Sprintf("%d 个活跃 · %s", a.miniWins.count(), d.cfg.MiniWinDefaultRatio)
+			}
+		}
+		navRow("❐", "小窗模式", "无边框圆角网页小窗、内置把手、四角等比缩放与岛内控制", miniSummary, "miniwin")
 	})
 
 	stSection(c, th, "AI 与监控")
@@ -1366,4 +1376,115 @@ func (a *app) renderStatsPage(c *ui.Context, d *draft, th settingsTheme) {
 			}
 		})
 	}
+}
+
+func (a *app) renderMiniWinPage(c *ui.Context, d *draft, th settingsTheme) {
+	before := d.cfg.MiniWinEnabled
+	stSection(c, th, "小窗控制岛")
+	stCard(c, th, func() {
+		stToggle(c, th, "在灵动岛常驻显示小窗控制岛", &d.cfg.MiniWinEnabled)
+		ui.Text(c, "开启后主岛会显示紧凑小窗图标，点击可展开管理多个网页小窗或一键新建；关闭后有活跃小窗时仍会自动显示。").
+			FontSize(11).TextColor(th.textSecondary)
+		stRow(c, th, "快捷操作", func() {
+			if ui.PrimaryButton(c, "新建网页小窗").Clicked() && a.miniWins != nil {
+				a.miniWins.openNewLauncher()
+			}
+		})
+	})
+	if d.cfg.MiniWinEnabled != before {
+		a.notifyDraftChanged()
+	}
+
+	stSection(c, th, "新建小窗默认形态")
+	stCard(c, th, func() {
+		ratioIDs := make([]string, len(miniRatioPresets))
+		for i, p := range miniRatioPresets {
+			ratioIDs[i] = p.ID
+		}
+		stRow(c, th, "默认固定比例", func() {
+			ui.Select(c, &d.cfg.MiniWinDefaultRatio, ratioIDs).Width(130)
+		})
+		stRow(c, th, "默认尺寸档位", func() {
+			ui.Select(c, &d.cfg.MiniWinDefaultSize, miniSizeTiers).Width(130)
+		})
+		stRow(c, th, "视图模式（User-Agent）", func() {
+			ui.Select(c, &d.cfg.MiniWinDefaultUAMode, miniUAModes).Width(130)
+		})
+		stToggle(c, th, "新建小窗默认置顶在最上层", &d.cfg.MiniWinDefaultTopmost)
+		stRow(c, th, "地址栏默认搜索引擎", func() {
+			ui.Select(c, &d.cfg.MiniWinSearchEngine, miniSearchEngines).Width(130)
+		})
+		ui.Text(c, "「自动」视图模式在横屏（16:10 / 16:9 / 4:3）使用桌面版，切换为竖屏（9:16）时自动切换移动端视图。长按小窗四个角 0.26 秒可锁定比例缩放。").
+			FontSize(11).TextColor(th.textSecondary)
+	})
+
+	stSection(c, th, "岛内快捷站点（最多展示前 4 个）")
+	stCard(c, th, func() {
+		removeIdx := -1
+		for i, site := range d.cfg.MiniWinQuickSites {
+			ui.Row(c).FillWidth().Height(28).AlignItems(ui.Center).Gap(8).Children(func() {
+				ui.Text(c, site.Name).FontSize(12.5).Bold().TextColor(th.textPrimary).Width(72)
+				ui.Text(c, sanitizeSummary(site.URL, 34)).FontSize(11.5).TextColor(th.textSecondary).Grow(1)
+				if ui.Button(c, "删除").Disabled(len(d.cfg.MiniWinQuickSites) <= 1).Clicked() {
+					removeIdx = i
+				}
+			})
+		}
+		if removeIdx >= 0 && removeIdx < len(d.cfg.MiniWinQuickSites) {
+			d.cfg.MiniWinQuickSites = append(d.cfg.MiniWinQuickSites[:removeIdx], d.cfg.MiniWinQuickSites[removeIdx+1:]...)
+			a.notifyDraftChanged()
+		}
+		ui.Row(c).FillWidth().Height(1).Background(th.cardStroke)
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+			ui.TextInput(c, &d.miniNewName).Width(92).Placeholder("名称")
+			ui.TextInput(c, &d.miniNewURL).Grow(1).Placeholder("网址（如 bilibili.com）")
+			if ui.Button(c, "添加").Disabled(strings.TrimSpace(d.miniNewName) == "" || strings.TrimSpace(d.miniNewURL) == "").Clicked() {
+				u := normalizeMiniURL(d.miniNewURL, d.cfg.MiniWinSearchEngine)
+				d.cfg.MiniWinQuickSites = append(d.cfg.MiniWinQuickSites, miniWinSite{
+					Name: strings.TrimSpace(d.miniNewName),
+					URL:  u,
+				})
+				d.miniNewName = ""
+				d.miniNewURL = ""
+				a.notifyDraftChanged()
+			}
+		})
+	})
+
+	stSection(c, th, "内置浏览器引擎与登录数据")
+	stCard(c, th, func() {
+		wvStatus := "已就绪（WebView2）"
+		wvCol := th.accent
+		if !mygo.WebViewAvailable() {
+			wvStatus = "未检测到 WebView2 Runtime"
+			wvCol = th.warnColor
+		}
+		stRow(c, th, "渲染引擎状态", func() {
+			ui.Text(c, wvStatus).FontSize(12).Bold().TextColor(wvCol)
+		})
+		stRow(c, th, "登录信息与站点数据", func() {
+			if ui.Button(c, "清除登录与缓存").Clicked() && a.miniWins != nil {
+				d.miniClearStatus = "正在清除…"
+				a.settings.Invalidate()
+				a.miniWins.clearBrowsingData(func(err error) {
+					if a.settings == nil {
+						return
+					}
+					a.settings.Update(func() {
+						if err != nil {
+							d.miniClearStatus = "清除失败: " + err.Error()
+						} else {
+							d.miniClearStatus = "已清除所有小窗登录态与缓存"
+						}
+						a.settings.Invalidate()
+					})
+				})
+			}
+		})
+		if d.miniClearStatus != "" {
+			ui.Text(c, d.miniClearStatus).FontSize(11.5).TextColor(th.accent)
+		}
+		ui.Text(c, "所有小窗共享独立的持久化浏览器会话（Cookies / LocalStorage / IndexedDB），关闭或重启应用后仍保持登录状态，且与主程序完全安全隔离。").
+			FontSize(11).TextColor(th.textSecondary)
+	})
 }
