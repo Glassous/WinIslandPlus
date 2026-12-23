@@ -105,9 +105,13 @@ func (a *app) renderSettingsHome(c *ui.Context, d *draft, th settingsTheme) {
 		collapseSummary += " · 完整媒体"
 	}
 
+	appearanceSummary := d.cfg.Style + " · " + d.cfg.Placement
+	if d.cfg.Placement == placements[5] {
+		appearanceSummary += " · " + d.cfg.TaskbarTheme
+	}
 	stSection(c, th, "外观与展示")
 	ui.Column(c).FillWidth().Background(th.cardBg).Border(1, th.cardStroke).Radius(10).Padding(4, 4).Gap(2).Children(func() {
-		navRow("◉", "外观与位置", "显示样式、屏幕位置、任务栏微调、透明度与氛围光", d.cfg.Style+" · "+d.cfg.Placement, "appearance")
+		navRow("◉", "外观与位置", "显示样式、屏幕位置、任务栏微调、透明度与氛围光", appearanceSummary, "appearance")
 		divider()
 		navRow("◫", "折叠显示", "图形化演示、堆叠模式、双环/双线与自由组合搭配", collapseSummary, "collapse")
 		divider()
@@ -179,20 +183,34 @@ func (a *app) renderCollapsePage(c *ui.Context, d *draft, th settingsTheme) {
 				}
 			}
 		})
-		preview := ui.Box(c).FillWidth().Height(112).Radius(12).Background(th.previewBg).Border(1, th.cardStroke).Cursor(ui.CursorPointer)
+		isLightPreview := a.isLightTheme(d.cfg)
+		previewBg := th.previewBg
+		if d.cfg.Placement == placements[5] && isLightPreview {
+			previewBg = ui.Hex("#e7e9ed")
+		}
+		preview := ui.Box(c).FillWidth().Height(112).Radius(12).Background(previewBg).Border(1, th.cardStroke).Cursor(ui.CursorPointer)
 		if preview.Clicked() && isStack {
 			d.previewUnstack = !d.previewUnstack
 			a.settings.Invalidate()
 		}
 		mocks := a.mockPreviewAgents()
 		preview.Draw(func(p *ui.Painter, r ui.Rect) {
+			ith := islandThemeFor(isLightPreview)
 			// Subtle mock desktop horizon line.
+			horizonTop := ui.RGBA(255, 255, 255, 0.04)
+			horizonBot := ui.RGBA(110, 231, 183, 0.04)
+			hintCol := ui.RGBA(255, 255, 255, 0.55)
+			if isLightPreview {
+				horizonTop = ui.RGBA(255, 255, 255, 0.45)
+				horizonBot = ui.RGBA(0, 0, 0, 0.04)
+				hintCol = ui.RGBA(0, 0, 0, 0.55)
+			}
 			p.FillGradient(r, ui.LinearGradient{
 				Angle: 180,
 				Stops: []ui.GradientStop{
-					{Color: ui.RGBA(255, 255, 255, 0.04), At: 0},
+					{Color: horizonTop, At: 0},
 					{Color: ui.Transparent, At: 0.4},
-					{Color: ui.RGBA(110, 231, 183, 0.04), At: 1},
+					{Color: horizonBot, At: 1},
 				},
 			}, 12)
 			const ph float32 = 34
@@ -253,29 +271,34 @@ func (a *app) renderCollapsePage(c *ui.Context, d *draft, th settingsTheme) {
 						if isFront {
 							ov = max(0, len(mocks)-vis)
 						}
-						a.drawStackedCard(p, mocks[idx], a.agentIcon(mocks[idx].Source), cardR, ph/2, len(order)-1-pos, isFront, true, ui.Hex("#ffbf70"), ov, pulse, d.cfg)
+						a.drawStackedCard(p, mocks[idx], a.agentIconThemed(mocks[idx].Source, isLightPreview), cardR, ph/2, len(order)-1-pos, isFront, true, ith.warn, ov, pulse, d.cfg)
 					}
 					curX += ph + step*float32(max(0, vis-1)) + gap
 				} else {
 					for i, m := range mocks {
 						ar := rect(curX, py, widths[i], ph)
 						p.Fill(ar, a.islandSurfaceColor(d.cfg), ph/2)
-						p.Stroke(ar, white.Alpha(0.10), ph/2, 1)
-						a.drawAgentPillContent(p, m, a.agentIcon(m.Source), ar, d.cfg, effMode, 1, ar.W, m.Stage == "waiting", pulse)
+						p.Stroke(ar, ith.border, ph/2, 1)
+						a.drawAgentPillContent(p, m, a.agentIconThemed(m.Source, isLightPreview), ar, d.cfg, effMode, 1, ar.W, m.Stage == "waiting", pulse)
 						curX += widths[i] + gap
 					}
 				}
 				// Preview media pill (circle vs full lyric pill).
 				mr := rect(curX, py, mediaW, ph)
-				p.Fill(mr, a.islandSurfaceColor(d.cfg), ph/2)
-				p.Stroke(mr, white.Alpha(0.10), ph/2, 1)
+				surf := a.islandSurfaceColor(d.cfg)
+				p.Fill(mr, surf, ph/2)
+				p.Stroke(mr, ith.border, ph/2, 1)
+				mediaPal := defaultSongPalette(true)
+				if isLightPreview {
+					mediaPal = lightSongPalette(mediaPal, surf, ith)
+				}
 				if mediaCircle {
-					bars(p, mr.X+mr.W/2-9.5, mr.Y+mr.H/2, 0.7, defaultSongPalette(true), 1)
+					bars(p, mr.X+mr.W/2-9.5, mr.Y+mr.H/2, 0.7, mediaPal, 1)
 				} else {
 					if a.logo != nil {
 						p.Clip(rect(mr.X+7, mr.Y+7, 20, 20), 5, func() { p.Image(a.logo, rect(mr.X+7, mr.Y+7, 20, 20), ui.Cover) })
 					}
-					p.Text(mr.X+33, mr.Y+9.5, "♪ 正在播放歌词…", 10.5, white.Alpha(0.88))
+					p.Text(mr.X+33, mr.Y+9.5, "♪ 正在播放歌词…", 10.5, ith.text.Alpha(0.88))
 				}
 			})
 			hint := "当前显示：" + d.cfg.AgentMode + " · " + d.cfg.QuotaStyle
@@ -287,7 +310,7 @@ func (a *app) renderCollapsePage(c *ui.Context, d *draft, th settingsTheme) {
 				}
 			}
 			hw := measure(p, hint, 10.5)
-			p.Text(r.X+(r.W-hw)/2, r.Y+r.H-20, hint, 10.5, ui.RGBA(255, 255, 255, 0.55))
+			p.Text(r.X+(r.W-hw)/2, r.Y+r.H-20, hint, 10.5, hintCol)
 		})
 	})
 
@@ -477,6 +500,7 @@ func (a *app) renderAppearancePage(c *ui.Context, d *draft, th settingsTheme) {
 	oldTB := d.cfg.TaskbarLeftOffset
 	oldTBW := d.cfg.TaskbarMaxWidth
 	oldTBB := d.cfg.TaskbarBgMatch
+	oldTBTheme := d.cfg.TaskbarTheme
 	oldGlow, oldGI := d.cfg.AmbientGlow, d.cfg.GlowIntensity
 
 	stSection(c, th, "基础外观")
@@ -489,6 +513,78 @@ func (a *app) renderAppearancePage(c *ui.Context, d *draft, th settingsTheme) {
 	if d.cfg.Placement == placements[5] {
 		stSection(c, th, "任务栏模式（天气组件右侧空白区）")
 		stCard(c, th, func() {
+			// Compact live preview simulating Windows light/dark taskbar surface.
+			isLight := a.isLightTheme(d.cfg)
+			tbPreviewBg := ui.Hex("#202226")
+			tbPreviewBorder := ui.RGBA(255, 255, 255, 0.08)
+			if isLight {
+				tbPreviewBg = ui.Hex("#e7e9ed")
+				tbPreviewBorder = ui.RGBA(0, 0, 0, 0.08)
+			}
+			previewBar := ui.Box(c).FillWidth().Height(48).Radius(8).Background(tbPreviewBg).Border(1, tbPreviewBorder)
+			previewBar.Draw(func(p *ui.Painter, r ui.Rect) {
+				ith := islandThemeFor(isLight)
+				p.Text(r.X+14, r.Y+10, "-12°C", 10.5, ith.text)
+				p.Text(r.X+14, r.Y+24, "多云", 10, ith.textSub)
+
+				u5a, uwa := 10.0, 42.0
+				u5b, uwb := 10.0, 62.0
+				m1 := &harness{Source: sourceCodex, Stage: "thinking", Quota5hUsed: &u5a, QuotaWeekUsed: &uwa}
+				m2 := &harness{Source: sourceAntigravity, Stage: "idle", Quota5hUsed: &u5b, QuotaWeekUsed: &uwb}
+				previewCfg := d.cfg
+				previewCfg.QuotaStyle = quotaStyles[1]
+				previewCfg.QuotaBarWidth = 52
+				measureFn := func(s string, sz float32) float32 { return measure(p, s, sz) }
+				const ph float32 = 30
+				py := r.Y + (r.H-ph)/2
+				curX := r.X + 70
+				for _, m := range []*harness{m1, m2} {
+					w := measureAgentPillWidthCfg(previewCfg, agentModes[0], m, a.agentIcon(m.Source) != nil, measureFn)
+					ar := rect(curX, py, w, ph)
+					p.Fill(ar, a.islandSurfaceColor(previewCfg), ph/2)
+					p.Stroke(ar, ith.border, ph/2, 1)
+					a.drawAgentPillContent(p, m, a.agentIconThemed(m.Source, isLight), ar, previewCfg, agentModes[0], 1, ar.W, false, 0)
+					curX += w + 8
+				}
+			})
+
+			// Theme mode selector: Follow System / Dark / Light.
+			sysState := "深色"
+			if a.systemLight {
+				sysState = "浅色"
+			}
+			ui.Column(c).FillWidth().Gap(6).Children(func() {
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+					ui.Text(c, "主题模式").FontSize(13.5).TextColor(th.textPrimary)
+					ui.Spacer(c)
+					if d.cfg.TaskbarTheme == taskbarThemes[0] {
+						ui.Text(c, "当前系统："+sysState).FontSize(11).TextColor(th.textSecondary)
+					}
+				})
+				ui.Row(c).FillWidth().Gap(6).Children(func() {
+					for _, tm := range taskbarThemes {
+						val := tm
+						selected := d.cfg.TaskbarTheme == val
+						bg := th.pageBg
+						border := th.cardStroke
+						fg := th.textPrimary
+						if selected {
+							bg = th.accentSoft
+							border = th.accent
+							fg = th.accent
+						}
+						btn := ui.Row(c).Key(val).Grow(1).Height(30).Radius(8).Background(bg).Border(1, border).AlignItems(ui.Center).Justify(ui.Center).Cursor(ui.CursorPointer)
+						btn.Children(func() {
+							ui.Text(c, val).FontSize(12.5).Bold().TextColor(fg).PassThrough()
+						})
+						if btn.Clicked() {
+							d.cfg.TaskbarTheme = val
+							a.notifyDraftChanged()
+						}
+					}
+				})
+			})
+
 			stRow(c, th, "左侧起始偏移", func() {
 				ui.Slider(c, &d.cfg.TaskbarLeftOffset, 0, 600).Width(150)
 				ui.Text(c, fmt.Sprintf("%.0f px", d.cfg.TaskbarLeftOffset)).FontSize(12).TextColor(th.textSecondary).Width(48)
@@ -497,8 +593,8 @@ func (a *app) renderAppearancePage(c *ui.Context, d *draft, th settingsTheme) {
 				ui.Slider(c, &d.cfg.TaskbarMaxWidth, 160, 900).Width(150)
 				ui.Text(c, fmt.Sprintf("%.0f px", d.cfg.TaskbarMaxWidth)).FontSize(12).TextColor(th.textSecondary).Width(48)
 			})
-			stToggle(c, th, "融合任务栏半透明深色", &d.cfg.TaskbarBgMatch)
-			ui.Text(c, "胶囊在任务栏内垂直居中，展开时向屏幕内侧弹出。空间不足时优先缩短歌词。").FontSize(11).TextColor(th.textSecondary)
+			stToggle(c, th, "融合任务栏半透明背景", &d.cfg.TaskbarBgMatch)
+			ui.Text(c, "支持跟随系统或手动切换深色/浅色，不透明度可在下方调整。胶囊在任务栏内垂直居中，展开时向屏幕内侧弹出。").FontSize(11).TextColor(th.textSecondary)
 		})
 	}
 
@@ -527,7 +623,7 @@ func (a *app) renderAppearancePage(c *ui.Context, d *draft, th settingsTheme) {
 
 	if oldP != d.cfg.Placement || oldS != d.cfg.Style || oldW != d.cfg.PillWidth || oldG != d.cfg.PillGap ||
 		oldO != d.cfg.PillOpacity || oldTB != d.cfg.TaskbarLeftOffset || oldTBW != d.cfg.TaskbarMaxWidth ||
-		oldTBB != d.cfg.TaskbarBgMatch || oldGlow != d.cfg.AmbientGlow || oldGI != d.cfg.GlowIntensity {
+		oldTBB != d.cfg.TaskbarBgMatch || oldTBTheme != d.cfg.TaskbarTheme || oldGlow != d.cfg.AmbientGlow || oldGI != d.cfg.GlowIntensity {
 		a.notifyDraftChanged()
 	}
 }
@@ -535,7 +631,7 @@ func (a *app) renderAppearancePage(c *ui.Context, d *draft, th settingsTheme) {
 func (a *app) renderAIToolsPage(c *ui.Context, d *draft, th settingsTheme) {
 	agentToggle := func(source, label string, v *bool) {
 		ui.Row(c).FillWidth().Height(30).AlignItems(ui.Center).Gap(8).Children(func() {
-			if ico := a.agentIcon(source); ico != nil {
+			if ico := a.agentIconThemed(source, !th.dark); ico != nil {
 				ui.Image(c, ico).Width(16).Height(16).Radius(4)
 			}
 			ui.Text(c, label).FontSize(13.5).TextColor(th.textPrimary)
@@ -686,7 +782,7 @@ func (a *app) renderNotifyPage(c *ui.Context, d *draft, th settingsTheme) {
 			target := ht
 			installed := isHookInstalled(target)
 			ui.Row(c).FillWidth().Height(34).AlignItems(ui.Center).Gap(8).Children(func() {
-				if ico := a.agentIcon(target.ID); ico != nil {
+				if ico := a.agentIconThemed(target.ID, !th.dark); ico != nil {
 					ui.Image(c, ico).Width(18).Height(18).Radius(4)
 				}
 				ui.Column(c).Grow(1).Gap(1).Children(func() {
@@ -1260,7 +1356,7 @@ func (a *app) renderStatsPage(c *ui.Context, d *draft, th settingsTheme) {
 					parts = append(parts, fmt.Sprintf("异常 %d", st.Errors))
 				}
 				ui.Row(c).FillWidth().Height(28).AlignItems(ui.Center).Gap(8).Children(func() {
-					if ico := a.agentIcon(src); ico != nil {
+					if ico := a.agentIconThemed(src, !th.dark); ico != nil {
 						ui.Image(c, ico).Width(16).Height(16).Radius(4)
 					}
 					ui.Text(c, label).FontSize(13).TextColor(th.textPrimary)

@@ -483,10 +483,11 @@ func (a *app) island(c *ui.Context) {
 	energy := clamp32(playAnim, 0, 1)
 
 	box.Draw(func(p *ui.Painter, _ ui.Rect) {
+		th := a.islandTheme(cfg)
 		var allHits []agentActionHit
 		if tgt.stacked {
 			anyAlert := false
-			alertCol := ui.Hex("#ffbf70")
+			alertCol := th.warn
 			pulse := float32(0.5 + 0.5*math.Sin(float64(now.UnixNano())/1e9*5.2))
 			for _, s := range sources {
 				if s == nil {
@@ -498,9 +499,9 @@ func (a *app) island(c *ui.Context) {
 				}
 				if pend != nil || ((s.Stage == "waiting" || s.Stage == "error" || s.Stage == "retrying") && (a.alerts == nil || !a.alerts.isDismissed(s))) {
 					anyAlert = true
-					alertCol = stageColor(s.Stage)
+					alertCol = stageColorFor(s.Stage, th)
 					if s.Stage == "waiting" || pend != nil {
-						alertCol = ui.Hex("#ffbf70")
+						alertCol = th.warn
 						break
 					}
 				}
@@ -514,7 +515,7 @@ func (a *app) island(c *ui.Context) {
 				if isFront {
 					ov = tgt.stackOverflow
 				}
-				a.drawStackedCard(p, s, a.agentIcon(s.Source), agentRects[idx], agentRads[idx], depth, isFront, anyAlert, alertCol, ov, pulse, cfg)
+				a.drawStackedCard(p, s, a.agentIconThemed(s.Source, th.light), agentRects[idx], agentRads[idx], depth, isFront, anyAlert, alertCol, ov, pulse, cfg)
 			}
 		} else {
 			for i, s := range sources {
@@ -527,16 +528,16 @@ func (a *app) island(c *ui.Context) {
 		if fpsRect.W > 8 && fpsRect.H > 8 && fpsLabel != "" {
 			fRad := fpsRect.H / 2
 			p.Fill(fpsRect, a.islandSurfaceColor(cfg), fRad)
-			if a.isTaskbarModeNow(cfg) && cfg.TaskbarBgMatch {
-				p.Stroke(fpsRect, white.Alpha(0.11), fRad, 1)
+			if (a.isTaskbarModeNow(cfg) && cfg.TaskbarBgMatch) || th.light {
+				p.Stroke(fpsRect, th.border, fRad, 1)
 			}
-			fc := mint
+			fc := th.mint
 			if !a.fpsSnap.Active {
-				fc = dim
+				fc = th.textSub
 			} else if float64(a.fpsSnap.Value) < cfg.FPSWarnLow {
-				fc = ui.Hex("#ff7a7a")
+				fc = th.quotaErr
 			} else if float64(a.fpsSnap.Value) < cfg.FPSWarnMid {
-				fc = ui.Hex("#ffbf70")
+				fc = th.warn
 			}
 			lw := measure(p, fpsLabel, 11.5)
 			p.Text(fpsRect.X+(fpsRect.W-lw)/2, fpsRect.Y+(fpsRect.H-15)/2, fpsLabel, 11.5, fc)
@@ -552,11 +553,23 @@ func (a *app) island(c *ui.Context) {
 		if ((playing || playAnim > 0.01) && (a.expanded || cfg.Style == styles[1] || t.art == nil)) || fading || animGlow {
 			p.AnimationFrameRate(60)
 		}
-		baseMix := max(pal.artMix*0.45*glowScale, eff*0.92)
 		surf := a.islandSurfaceColor(cfg)
+		baseMix := max(pal.artMix*0.45*glowScale, eff*0.92)
+		if th.light {
+			baseMix = eff * 0.96
+		}
+		useLightMedia := th.light && eff <= 0.005
+		mediaPal := pal
+		if useLightMedia {
+			mediaPal = lightSongPalette(pal, surf, th)
+		}
 		p.Fill(mediaRect, surf.MixOklab(pal.cardBase.Alpha(float32(surf.A)/255), baseMix), rad)
-		if (a.isTaskbarModeNow(cfg) && cfg.TaskbarBgMatch && mm < 0.35) || (showCaption && forceCover && mm < 0.35) {
-			p.Stroke(mediaRect, white.Alpha(0.18), rad, 1)
+		if (a.isTaskbarModeNow(cfg) && cfg.TaskbarBgMatch && mm < 0.35) || (th.light && mm < 0.35) || (showCaption && forceCover && mm < 0.35) {
+			strokeCol := white.Alpha(0.18)
+			if th.light {
+				strokeCol = th.border
+			}
+			p.Stroke(mediaRect, strokeCol, rad, 1)
 		}
 		p.Clip(mediaRect, rad, func() {
 			if eff > 0.005 {
@@ -586,32 +599,36 @@ func (a *app) island(c *ui.Context) {
 				}
 				p.Clip(r, covRad, func() { p.Image(a.cover, r, ui.Cover) })
 				if mm > 0.10 {
-					p.Stroke(r, white.Alpha(0.16*mm), covRad, 1)
+					p.Stroke(r, th.tint.Alpha(0.16*mm), covRad, 1)
 				}
 			} else {
-				bars(p, x+w/2-9.5, y+mediaRect.H/2, playAnim, pal, 1)
+				bars(p, x+w/2-9.5, y+mediaRect.H/2, playAnim, mediaPal, 1)
 			}
 			// Pill layer
 			if mm < 0.65 && !circleLike && w > pillH+14 {
 				switch cfg.Style {
 				case styles[1]:
-					bars(p, x+w-30, y+mediaRect.H/2, playAnim, pal, 1)
+					bars(p, x+w-30, y+mediaRect.H/2, playAnim, mediaPal, 1)
 				case styles[2]:
-					ring(p, x+w-18, y+mediaRect.H/2, pos, t.duration, pal)
+					ring(p, x+w-18, y+mediaRect.H/2, pos, t.duration, mediaPal)
 				default:
-					line(p, rect(x+pillH+5, y+mediaRect.H/2-size*.7, w-pillH-15, size*1.6), size, label, v, clock, end, a.cfg.Highlight, pal, 1)
+					line(p, rect(x+pillH+5, y+mediaRect.H/2-size*.7, w-pillH-15, size*1.6), size, label, v, clock, end, a.cfg.Highlight, mediaPal, 1)
 				}
 			}
 			// Expanded card layer
 			if mm > 0.35 {
-				a.card(p, x, y, pos, lyric, lyricVerse, clock, end, cardAlpha, playAnim, seekAnim, pal, btnHover, btnScale, hasTwoLine)
+				a.card(p, x, y, pos, lyric, lyricVerse, clock, end, cardAlpha, playAnim, seekAnim, mediaPal, btnHover, btnScale, hasTwoLine)
 			}
 		})
 		if eff <= 0.005 {
 			if pal.hasArt && pal.artMix > 0.01 && mm <= 0.35 {
-				p.Stroke(mediaRect, pal.rimLight.Alpha(0.16*pal.artMix), rad, 1)
+				if th.light {
+					p.Stroke(mediaRect, th.border, rad, 1)
+				} else {
+					p.Stroke(mediaRect, pal.rimLight.Alpha(0.16*pal.artMix), rad, 1)
+				}
 			} else if mm > 0.35 {
-				p.Stroke(mediaRect, white.Alpha(0.08*cardAlpha), rad, 1)
+				p.Stroke(mediaRect, th.cardBorder.Alpha(cardAlpha), rad, 1)
 			}
 		}
 	})
@@ -641,6 +658,10 @@ func (a *app) island(c *ui.Context) {
 			}
 			// True alpha-masked two-line lyric peek so the next line fades cleanly into the ambient lighting.
 			if hasTwoLine {
+				peekPal := pal
+				if a.isLightTheme(cfg) && eff <= 0.005 {
+					peekPal = lightSongPalette(pal, a.islandSurfaceColor(cfg), a.islandTheme(cfg))
+				}
 				ui.Box(c).Absolute().Left(mediaRect.X).Top(mediaRect.Y).Size(mediaRect.W, mediaRect.H).Radius(rad).Clip().PassThrough().Children(func() {
 					ui.Box(c).Absolute().Left(94).Top(52).Size(234, 32).
 						MaskLinearGradient(ui.LinearGradient{
@@ -651,8 +672,8 @@ func (a *app) island(c *ui.Context) {
 								{Color: ui.Transparent, At: 1.0},
 							},
 						}).PassThrough().Draw(func(p *ui.Painter, lr ui.Rect) {
-						line(p, rect(lr.X, lr.Y+1, lr.W, 17), 12.5, lyric, lyricVerse, clock, end, a.cfg.Highlight, pal, cardAlpha)
-						p.Text(lr.X, lr.Y+18, nextVerse.Text, 12.5, pal.lyricNext.Alpha(cardAlpha*0.92))
+						line(p, rect(lr.X, lr.Y+1, lr.W, 17), 12.5, lyric, lyricVerse, clock, end, a.cfg.Highlight, peekPal, cardAlpha)
+						p.Text(lr.X, lr.Y+18, nextVerse.Text, 12.5, peekPal.lyricNext.Alpha(cardAlpha*0.92))
 					})
 				})
 			}

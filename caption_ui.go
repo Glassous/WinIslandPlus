@@ -132,15 +132,30 @@ func (a *app) drawCaption(p *ui.Painter, r ui.Rect, rad, mm float32, cfg config,
 	if r.W <= 1 || r.H <= 1 {
 		return nil
 	}
+	th := a.islandTheme(cfg)
 	surf := a.islandSurfaceColor(cfg)
 	p.Fill(r, surf, rad)
-	if a.isTaskbarModeNow(cfg) && cfg.TaskbarBgMatch && mm < 0.35 {
-		p.Stroke(r, white.Alpha(0.11), rad, 1)
+	if ((a.isTaskbarModeNow(cfg) && cfg.TaskbarBgMatch) || th.light) && mm < 0.35 {
+		p.Stroke(r, th.border, rad, 1)
 	} else if mm > 0.35 {
-		p.Stroke(r, white.Alpha(0.10*mm), rad, 1)
+		p.Stroke(r, th.cardBorder.Alpha(mm), rad, 1)
 	}
 
 	txt, _, dotCol, wantPulse := a.captionPillDisplay(cfg)
+	if th.light {
+		switch dotCol {
+		case mint:
+			dotCol = th.mint
+		case dim:
+			dotCol = th.textSub
+		case ui.Hex("#ffbf70"):
+			dotCol = th.warn
+		case ui.Hex("#ff7a7a"):
+			dotCol = th.err
+		default:
+			dotCol = th.text.Alpha(0.85)
+		}
+	}
 	pulseAlpha := float32(1)
 	if wantPulse {
 		pulseAlpha = float32(0.45 + 0.55*(0.5+0.5*math.Sin(float64(now.UnixNano())/1e9*4.8)))
@@ -153,7 +168,7 @@ func (a *app) drawCaption(p *ui.Painter, r ui.Rect, rad, mm float32, cfg config,
 			alpha := clamp32(1-mm/0.55, 0, 1)
 			const padX float32 = 14
 			fontSize := float32(12.5)
-			a.drawCaptionTextTrailing(p, rect(r.X+padX, r.Y, max(0, r.W-padX*2), r.H), fontSize, txt, white.Alpha(0.92*alpha))
+			a.drawCaptionTextTrailing(p, rect(r.X+padX, r.Y, max(0, r.W-padX*2), r.H), fontSize, txt, th.text.Alpha(0.92*alpha))
 			return
 		}
 
@@ -166,22 +181,22 @@ func (a *app) drawCaption(p *ui.Painter, r ui.Rect, rad, mm float32, cfg config,
 		dotR := rect(x+16, y+18, 7, 7)
 		p.Fill(dotR, dotCol.Alpha(alpha*pulseAlpha), 3.5)
 		engLbl := a.captionEngineLabel(cfg)
-		p.Text(x+29, y+13, engLbl, 12, white.Alpha(0.92*alpha))
+		p.Text(x+29, y+13, engLbl, 12, th.text.Alpha(0.92*alpha))
 
 		modeLbl := "原文"
-		modeCol := white.Alpha(0.65 * alpha)
-		modeBg := white.Alpha(0.10 * alpha)
+		modeCol := th.text.Alpha(0.65 * alpha)
+		modeBg := th.tint.Alpha(0.10 * alpha)
 		if cfg.CaptionTranslateEnabled && a.captionShowTrans {
 			modeLbl = "译文"
 			if snap.Live.Translated == "" {
 				modeLbl = "原文"
 			}
-			modeCol = mint.Alpha(alpha)
-			modeBg = mint.Alpha(0.16 * alpha)
+			modeCol = th.mint.Alpha(alpha)
+			modeBg = th.mint.Alpha(0.16 * alpha)
 			if snap.Live.Original != "" && snap.Live.Translated == "" && snap.Live.TransState == "pending" {
 				modeLbl = "翻译中…"
-				modeCol = ui.Hex("#ffbf70").Alpha(alpha)
-				modeBg = ui.Hex("#ffbf70").Alpha(0.16 * alpha)
+				modeCol = th.warn.Alpha(alpha)
+				modeBg = th.warn.Alpha(0.16 * alpha)
 			}
 		}
 		mw := measure(p, modeLbl, 10.5) + 14
@@ -198,20 +213,20 @@ func (a *app) drawCaption(p *ui.Painter, r ui.Rect, rad, mm float32, cfg config,
 			pauseLbl = "继续"
 		}
 		pauseR := rect(x+w-68, y+10.5, 52, 23)
-		p.Fill(pauseR, white.Alpha(a.captionBtnBg("pause", 0.10)*alpha), 11.5)
+		p.Fill(pauseR, th.tint.Alpha(a.captionBtnBg("pause", 0.09)*alpha), 11.5)
 		pw := measure(p, pauseLbl, 11)
-		p.Text(pauseR.X+(pauseR.W-pw)/2, pauseR.Y+4.5, pauseLbl, 11, white.Alpha(0.9*alpha))
+		p.Text(pauseR.X+(pauseR.W-pw)/2, pauseR.Y+4.5, pauseLbl, 11, th.text.Alpha(0.9*alpha))
 		hits = append(hits, captionActionHit{kind: "pause", rect: pauseR})
 
 		// Current utterance area (strictly single-layer, up to 2 lines).
 		curBox := rect(x+14, y+41, w-28, 46)
-		p.Fill(curBox, white.Alpha(0.05*alpha), 10)
+		p.Fill(curBox, th.tint.Alpha(0.05*alpha), 10)
 		lines := wrapCaptionLines(p, txt, curBox.W-20, 12.5, 2)
 		if len(lines) == 1 {
-			p.Text(curBox.X+10, curBox.Y+14.5, lines[0], 12.5, white.Alpha(0.95*alpha))
+			p.Text(curBox.X+10, curBox.Y+14.5, lines[0], 12.5, th.text.Alpha(0.95*alpha))
 		} else {
 			for i, ln := range lines {
-				p.Text(curBox.X+10, curBox.Y+6+float32(i)*18, ln, 12.5, white.Alpha(0.95*alpha))
+				p.Text(curBox.X+10, curBox.Y+6+float32(i)*18, ln, 12.5, th.text.Alpha(0.95*alpha))
 			}
 		}
 
@@ -234,7 +249,11 @@ func (a *app) drawCaption(p *ui.Painter, r ui.Rect, rad, mm float32, cfg config,
 		if errHint != "" {
 			eh := wrapCaptionLines(p, errHint, w-32, 10.5, 1)
 			if len(eh) > 0 {
-				p.Text(x+16, y+124, eh[0], 10.5, ui.Hex("#ff8b8b").Alpha(0.9*alpha))
+				errCol := ui.Hex("#ff8b8b")
+				if th.light {
+					errCol = th.err
+				}
+				p.Text(x+16, y+124, eh[0], 10.5, errCol.Alpha(0.9*alpha))
 			}
 			histTop = y + 142
 			histCount = 2
@@ -252,25 +271,25 @@ func (a *app) drawCaption(p *ui.Painter, r ui.Rect, rad, mm float32, cfg config,
 				ht, _ := captionDisplayText(snap.History[i], cfg, a.captionShowTrans)
 				hl := wrapCaptionLines(p, ht, w-32, 11, 1)
 				if len(hl) > 0 {
-					p.Text(x+16, histTop+float32(row)*18, hl[0], 11, white.Alpha(0.66*alpha))
+					p.Text(x+16, histTop+float32(row)*18, hl[0], 11, th.text.Alpha(0.66*alpha))
 				}
 				row++
 			}
 		} else if errHint == "" {
-			p.Text(x+16, histTop+10, "暂无历史字幕记录", 11, dim.Alpha(0.55*alpha))
+			p.Text(x+16, histTop+10, "暂无历史字幕记录", 11, th.textSub.Alpha(0.55*alpha))
 		}
 
 		// Divider + bottom action bar.
 		btnY := y + h - 40
-		p.Fill(rect(x+14, btnY-8, w-28, 1), white.Alpha(0.08*alpha), 0)
+		p.Fill(rect(x+14, btnY-8, w-28, 1), th.tint.Alpha(0.08*alpha), 0)
 
 		transBtnLbl := "翻译: 关"
-		transCol := white.Alpha(0.88 * alpha)
-		transBg := white.Alpha(a.captionBtnBg("toggle_trans", 0.09) * alpha)
+		transCol := th.text.Alpha(0.88 * alpha)
+		transBg := th.tint.Alpha(a.captionBtnBg("toggle_trans", 0.08) * alpha)
 		if cfg.CaptionTranslateEnabled {
 			transBtnLbl = "翻译: 开"
-			transCol = mint.Alpha(alpha)
-			transBg = mint.Alpha(a.captionBtnBg("toggle_trans", 0.16) * alpha)
+			transCol = th.mint.Alpha(alpha)
+			transBg = th.mint.Alpha(a.captionBtnBg("toggle_trans", 0.16) * alpha)
 		}
 
 		modeBtnLbl := "看原文"
@@ -293,17 +312,17 @@ func (a *app) drawCaption(p *ui.Painter, r ui.Rect, rad, mm float32, cfg config,
 				kind:    "toggle_mode",
 				label:   modeBtnLbl,
 				w:       66,
-				bg:      white.Alpha(a.captionBtnBg("toggle_mode", 0.09) * alpha),
-				fg:      white.Alpha(0.90 * alpha),
+				bg:      th.tint.Alpha(a.captionBtnBg("toggle_mode", 0.08) * alpha),
+				fg:      th.text.Alpha(0.90 * alpha),
 				enabled: modeBtnEnabled,
 			},
-			{kind: "copy", label: "复制", w: 56, bg: white.Alpha(a.captionBtnBg("copy", 0.09) * alpha), fg: white.Alpha(0.90 * alpha), enabled: true},
-			{kind: "clear", label: "清空", w: 56, bg: white.Alpha(a.captionBtnBg("clear", 0.09) * alpha), fg: white.Alpha(0.90 * alpha), enabled: true},
-			{kind: "settings", label: "设置", w: 56, bg: white.Alpha(a.captionBtnBg("settings", 0.09) * alpha), fg: white.Alpha(0.90 * alpha), enabled: true},
+			{kind: "copy", label: "复制", w: 56, bg: th.tint.Alpha(a.captionBtnBg("copy", 0.08) * alpha), fg: th.text.Alpha(0.90 * alpha), enabled: true},
+			{kind: "clear", label: "清空", w: 56, bg: th.tint.Alpha(a.captionBtnBg("clear", 0.08) * alpha), fg: th.text.Alpha(0.90 * alpha), enabled: true},
+			{kind: "settings", label: "设置", w: 56, bg: th.tint.Alpha(a.captionBtnBg("settings", 0.08) * alpha), fg: th.text.Alpha(0.90 * alpha), enabled: true},
 		}
 		if a.copiedUntil.After(now) && a.toastMsg == "已复制字幕" {
 			defs[2].label = "已复制"
-			defs[2].fg = mint.Alpha(alpha)
+			defs[2].fg = th.mint.Alpha(alpha)
 		}
 		const bGap float32 = 6
 		bx := x + 14
@@ -312,8 +331,8 @@ func (a *app) drawCaption(p *ui.Painter, r ui.Rect, rad, mm float32, cfg config,
 			fg := d.fg
 			bg := d.bg
 			if !d.enabled {
-				fg = dim.Alpha(0.45 * alpha)
-				bg = white.Alpha(0.04 * alpha)
+				fg = th.textSub.Alpha(0.45 * alpha)
+				bg = th.tint.Alpha(0.04 * alpha)
 			}
 			p.Fill(br, bg, 13)
 			lw := measure(p, d.label, 11.2)
@@ -335,19 +354,20 @@ func (a *app) captionBtnBg(kind string, base float32) float32 {
 }
 
 func (a *app) drawCaptionSelectors(p *ui.Painter, x, y float32, cfg config, alpha float32) []captionActionHit {
+	th := a.islandTheme(cfg)
 	hits := make([]captionActionHit, 0, 8)
 	button := func(left, width float32, kind, label string, selected bool) {
 		r := rect(left, y, width, 25)
-		bg, fg := white.Alpha(a.captionBtnBg(kind, 0.07)*alpha), white.Alpha(0.74*alpha)
+		bg, fg := th.tint.Alpha(a.captionBtnBg(kind, 0.07)*alpha), th.text.Alpha(0.74*alpha)
 		if selected {
-			bg, fg = mint.Alpha(a.captionBtnBg(kind, 0.17)*alpha), mint.Alpha(alpha)
+			bg, fg = th.mint.Alpha(a.captionBtnBg(kind, 0.17)*alpha), th.mint.Alpha(alpha)
 		}
 		p.Fill(r, bg, 9)
 		p.Text(left+(width-measure(p, label, 11))/2, y+5, label, 11, fg)
 		hits = append(hits, captionActionHit{kind: kind, rect: r})
 	}
 	if a.cfg.CaptionEngine == captionEngines[0] {
-		p.Text(x+4, y+5, "识别语言由 Windows 管理", 11, dim.Alpha(alpha))
+		p.Text(x+4, y+5, "识别语言由 Windows 管理", 11, th.textSub.Alpha(alpha))
 	} else {
 		for i, lang := range captionLanguages {
 			button(x+float32(i)*41, 38, "lang:"+lang.code, lang.label, cfg.CaptionSTTLanguage == lang.code)

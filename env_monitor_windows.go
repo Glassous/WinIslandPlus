@@ -246,6 +246,11 @@ func (em *envMonitor) start() {
 			mygo.RunOnMain(func() { cfg = a.layout() })
 			now := time.Now()
 			video = foregroundVideoName(cfg, video)
+			var sysLight bool
+			checkTB := now.Sub(lastTaskbar) >= time.Second
+			if checkTB {
+				sysLight = readSystemLightTheme()
+			}
 			obs, transient := detectFullscreenChecked(cfg.FPSIgnoreList)
 			fs, moved := em.debounceFS(obs, transient)
 			if cfg.FullscreenKeepOnTop && !fs.Exclusive {
@@ -284,8 +289,13 @@ func (em *envMonitor) start() {
 					a.visibility()
 					a.updateClickThrough()
 				}
-				if now.Sub(lastTaskbar) >= time.Second {
+				themeChanged := false
+				if checkTB {
 					lastTaskbar = now
+					if sysLight != a.systemLight {
+						a.systemLight = sysLight
+						themeChanged = true
+					}
 					a.checkTaskbar()
 				}
 				next := snap
@@ -294,10 +304,10 @@ func (em *envMonitor) start() {
 				}
 				prev := a.fpsSnap
 				a.fpsSnap = next
-				if moved || videoChanged || prev.Active != next.Active || prev.Value != next.Value || prev.Source != next.Source ||
+				if moved || videoChanged || themeChanged || prev.Active != next.Active || prev.Value != next.Value || prev.Source != next.Source ||
 					(cur.FPSFormat == fpsFormats[2] && formatFPSLabel(prev, cur.FPSFormat) != formatFPSLabel(next, cur.FPSFormat)) {
 					a.win.Invalidate()
-					if a.settings != nil && a.draft != nil && (a.draft.page == "fps" || videoChanged && a.draft.page == "captions") {
+					if a.settings != nil && a.draft != nil && (a.draft.page == "fps" || (videoChanged && a.draft.page == "captions") || (themeChanged && (a.draft.page == "appearance" || a.draft.page == "collapse"))) {
 						a.settings.Invalidate()
 					}
 				}

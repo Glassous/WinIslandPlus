@@ -611,3 +611,139 @@ func (a *app) advanceGlow(now time.Time, playing, expanded, active bool) {
 		a.glowPhase += dt
 	}
 }
+
+type islandTheme struct {
+	light      bool
+	tint       ui.Color // white on dark, black on light for translucent overlays
+	text       ui.Color
+	textSub    ui.Color
+	textMuted  ui.Color
+	border     ui.Color
+	cardBorder ui.Color
+	track      ui.Color
+	mint       ui.Color
+	warn       ui.Color
+	err        ui.Color
+	quotaErr   ui.Color
+	retrying   ui.Color
+	compacting ui.Color
+	tool       ui.Color
+	done       ui.Color
+	idle       ui.Color
+	stackBgMix ui.Color
+	badgeBg    ui.Color
+	dotOutline ui.Color
+}
+
+func resolveTaskbarLight(theme string, sysLight bool) bool {
+	switch theme {
+	case taskbarThemes[2]: // 浅色
+		return true
+	case taskbarThemes[1]: // 深色
+		return false
+	default: // 跟随系统
+		return sysLight
+	}
+}
+
+func (a *app) isLightTheme(cfg config) bool {
+	if !a.isTaskbarModeNow(cfg) {
+		return false
+	}
+	return resolveTaskbarLight(cfg.TaskbarTheme, a.systemLight)
+}
+
+func (a *app) islandTheme(cfg config) islandTheme {
+	return islandThemeFor(a.isLightTheme(cfg))
+}
+
+func islandThemeFor(light bool) islandTheme {
+	if light {
+		return islandTheme{
+			light:      true,
+			tint:       black,
+			text:       ui.Hex("#18181b"),
+			textSub:    ui.Hex("#52525b"),
+			textMuted:  ui.Hex("#6c6c76"),
+			border:     ui.RGBA(0, 0, 0, 0.12),
+			cardBorder: ui.RGBA(0, 0, 0, 0.10),
+			track:      ui.RGBA(0, 0, 0, 0.15),
+			mint:       ui.Hex("#047857"),
+			warn:       ui.Hex("#b45309"),
+			err:        ui.Hex("#dc2626"),
+			quotaErr:   ui.Hex("#dc2626"),
+			retrying:   ui.Hex("#b45309"),
+			compacting: ui.Hex("#7e22ce"),
+			tool:       ui.Hex("#6d28d9"),
+			done:       ui.Hex("#0369a1"),
+			idle:       ui.Hex("#52525b"),
+			stackBgMix: ui.Hex("#dfe1e6"),
+			badgeBg:    ui.Hex("#e4e4e7"),
+			dotOutline: ui.Hex("#f6f7f9"),
+		}
+	}
+	return islandTheme{
+		light:      false,
+		tint:       white,
+		text:       white,
+		textSub:    dim,
+		textMuted:  lyricNext,
+		border:     white.Alpha(0.11),
+		cardBorder: white.Alpha(0.08),
+		track:      ui.Hex("#3a3a42"),
+		mint:       mint,
+		warn:       ui.Hex("#ffbf70"),
+		err:        ui.Hex("#ff6b6b"),
+		quotaErr:   ui.Hex("#ff7a7a"),
+		retrying:   ui.Hex("#f59e0b"),
+		compacting: ui.Hex("#c084fc"),
+		tool:       ui.Hex("#a78bfa"),
+		done:       ui.Hex("#7dd3fc"),
+		idle:       ui.Hex("#8a8a94"),
+		stackBgMix: ui.Hex("#1e1e24"),
+		badgeBg:    ui.Hex("#27272d"),
+		dotOutline: black,
+	}
+}
+
+// ensureContrastDark lowers c's lightness in HSL until it reaches minRatio against a light bg.
+func ensureContrastDark(c, bg ui.Color, minRatio float64) ui.Color {
+	if contrastRatio(c, bg) >= minRatio {
+		return c
+	}
+	h, s, l := rgbToHSL(float64(c.R)/255, float64(c.G)/255, float64(c.B)/255)
+	for i := 0; i < 20 && l > 0.14; i++ {
+		l -= 0.035
+		if s < 0.72 && s > 0.12 {
+			s = math.Min(0.85, s+0.02)
+		}
+		cand := hslToRGB(h, s, l)
+		if contrastRatio(cand, bg) >= minRatio {
+			return cand
+		}
+	}
+	return c.MixOklab(ui.Hex("#18181b"), 0.55)
+}
+
+// lightSongPalette adapts a songPalette for readable rendering on a light surface.
+func lightSongPalette(p songPalette, bg ui.Color, th islandTheme) songPalette {
+	out := p
+	out.cardBase = bg
+	if !p.hasArt {
+		out.accent = th.mint
+		out.accent2 = th.mint.MixOklab(th.text, 0.18)
+	} else {
+		out.accent = ensureContrastDark(p.accent, bg, 4.5)
+		out.accent2 = ensureContrastDark(p.accent2, bg, 4.0)
+	}
+	out.titleText = th.text
+	out.lyricLit = th.text
+	out.lyricDim = th.textSub
+	out.lyricNext = th.textMuted
+	out.subText = th.textSub
+	out.trackBg = th.track
+	out.rimLight = th.border
+	out.btnHover = th.text
+	out.ctrlGlyph = th.text
+	return out
+}

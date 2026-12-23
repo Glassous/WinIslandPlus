@@ -20,6 +20,7 @@ const (
 
 var root = filepath.Join(os.Getenv("LOCALAPPDATA"), appName)
 var placements = []string{"顶部居中", "左上角", "右上角", "底部居中", "自定义", "任务栏模式"}
+var taskbarThemes = []string{"跟随系统", "深色", "浅色"}
 var styles = []string{"歌词", "频谱", "进度环"}
 var agentModes = []string{"状态与用量", "上下文长度", "额度 (5h/周)", "简化额度", "精简图标", "堆叠模式", "自定义组合"}
 var quotaStyles = []string{"双环", "双线"}
@@ -147,6 +148,7 @@ type config struct {
 	TaskbarLeftOffset                                                            float64
 	TaskbarMaxWidth                                                              float64
 	TaskbarBgMatch                                                               bool
+	TaskbarTheme                                                                 string
 	CaptionEnabled                                                               bool
 	CaptionEngine                                                                string
 	CaptionAutoLaunchWin                                                         bool
@@ -248,6 +250,7 @@ func defaultConfig() config {
 		TaskbarLeftOffset:        156,
 		TaskbarMaxWidth:          520,
 		TaskbarBgMatch:           true,
+		TaskbarTheme:             taskbarThemes[0],
 		CaptionEnabled:           false,
 		CaptionEngine:            captionEngines[0],
 		CaptionAutoLaunchWin:     true,
@@ -358,6 +361,9 @@ func normalizeConfig(cfg *config) {
 		cfg.TaskbarMaxWidth = 520
 	}
 	cfg.TaskbarMaxWidth = min(900, max(160, cfg.TaskbarMaxWidth))
+	if !containsStr(taskbarThemes, cfg.TaskbarTheme) {
+		cfg.TaskbarTheme = taskbarThemes[0]
+	}
 	if !containsStr(captionEngines, cfg.CaptionEngine) {
 		cfg.CaptionEngine = captionEngines[0]
 	}

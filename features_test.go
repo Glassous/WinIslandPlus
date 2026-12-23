@@ -1,8 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"image"
+	"image/color"
 	"testing"
+
+	"github.com/egoist/mygo/ui"
 )
 
 func TestQuotaDualBarWidthExpansion(t *testing.T) {
@@ -232,6 +237,159 @@ func TestConfigLoadBackwardCompat(t *testing.T) {
 	}
 	if cfg.AutoExpandOnDone {
 		t.Fatal("expected AutoExpandOnDone default false")
+	}
+	if cfg.TaskbarTheme != taskbarThemes[0] {
+		t.Fatalf("expected default TaskbarTheme=%q, got %q", taskbarThemes[0], cfg.TaskbarTheme)
+	}
+	bad := defaultConfig()
+	bad.TaskbarTheme = "invalid"
+	normalizeConfig(&bad)
+	if bad.TaskbarTheme != taskbarThemes[0] {
+		t.Fatalf("expected invalid TaskbarTheme normalized to %q, got %q", taskbarThemes[0], bad.TaskbarTheme)
+	}
+}
+
+func TestTaskbarThemeModesAndSurface(t *testing.T) {
+	if !resolveTaskbarLight(taskbarThemes[0], true) || resolveTaskbarLight(taskbarThemes[0], false) {
+		t.Fatal("expected follow-system to mirror systemLight")
+	}
+	if resolveTaskbarLight(taskbarThemes[1], true) || resolveTaskbarLight(taskbarThemes[1], false) {
+		t.Fatal("expected dark mode to always resolve false")
+	}
+	if !resolveTaskbarLight(taskbarThemes[2], true) || !resolveTaskbarLight(taskbarThemes[2], false) {
+		t.Fatal("expected light mode to always resolve true")
+	}
+
+	a := &app{systemLight: true}
+	cfg := defaultConfig()
+	cfg.Placement = placements[0]
+	cfg.TaskbarTheme = taskbarThemes[2]
+	if a.isLightTheme(cfg) {
+		t.Fatal("expected non-taskbar placement to ignore TaskbarTheme")
+	}
+
+	cfg.Placement = placements[5]
+	if !a.isLightTheme(cfg) {
+		t.Fatal("expected taskbar mode with light theme to resolve light")
+	}
+	lightMatch := a.islandSurfaceColor(cfg)
+	if relLuminance(lightMatch) < 0.85 || lightMatch.A > 230 {
+		t.Fatalf("expected translucent light taskbar surface, got %+v lum=%.2f", lightMatch, relLuminance(lightMatch))
+	}
+
+	cfg.TaskbarBgMatch = false
+	cfg.PillOpacity = 1.0
+	lightSolid := a.islandSurfaceColor(cfg)
+	if relLuminance(lightSolid) < 0.90 || lightSolid.A != 255 {
+		t.Fatalf("expected solid light surface when TaskbarBgMatch=false, got %+v lum=%.2f", lightSolid, relLuminance(lightSolid))
+	}
+
+	cfg.TaskbarBgMatch = true
+	cfg.TaskbarTheme = taskbarThemes[1]
+	if a.isLightTheme(cfg) {
+		t.Fatal("expected explicit dark theme to override systemLight=true")
+	}
+	darkMatch := a.islandSurfaceColor(cfg)
+	if relLuminance(darkMatch) > 0.05 {
+		t.Fatalf("expected dark taskbar surface, got %+v lum=%.2f", darkMatch, relLuminance(darkMatch))
+	}
+
+	cfg.TaskbarTheme = taskbarThemes[0]
+	cfg.FullscreenCustomEnabled = true
+	a.fsInfo = fullscreenInfo{Active: true}
+	if a.isLightTheme(cfg) {
+		t.Fatal("expected custom fullscreen placement to suspend light taskbar theme")
+	}
+}
+
+func TestLightThemeContrastAndPalette(t *testing.T) {
+	th := islandThemeFor(true)
+	bg := ui.Hex("#f6f7f9")
+	if r := contrastRatio(th.text, bg); r < 10.0 {
+		t.Fatalf("light text contrast too low: %.2f", r)
+	}
+	if r := contrastRatio(th.textSub, bg); r < 5.0 {
+		t.Fatalf("light subtext contrast too low: %.2f", r)
+	}
+	for _, stage := range []string{"idle", "thinking", "tool", "waiting", "done", "error", "retrying", "compacting"} {
+		c := stageColorFor(stage, th)
+		if r := contrastRatio(c, bg); r < 4.0 {
+			t.Fatalf("light stage %q contrast too low: %.2f (%+v)", stage, r, c)
+		}
+	}
+
+	artPal := extractPalette(solidArt(80, 80, color.RGBA{120, 240, 200, 255}))
+	lp := lightSongPalette(artPal, bg, th)
+	if r := contrastRatio(lp.accent, bg); r < 4.2 {
+		t.Fatalf("light adapted accent contrast too low: %.2f (%+v)", r, lp.accent)
+	}
+	if r := contrastRatio(lp.lyricLit, bg); r < 10.0 {
+		t.Fatalf("light adapted lyricLit contrast too low: %.2f", r)
+	}
+}
+
+func TestIconPolarityAndInversion(t *testing.T) {
+	decode := func(name string, data []byte) image.Image {
+		t.Helper()
+		img, _, err := image.Decode(bytes.NewReader(data))
+		if err != nil {
+			t.Fatalf("decode %s: %v", name, err)
+		}
+		return img
+	}
+
+	// White monochrome transparent logos must invert for light backgrounds.
+	if got := iconPolarity(decode("codex.png", codexIconPNG)); got != 1 {
+		t.Fatalf("expected codex.png polarity=1, got %d", got)
+	}
+	if got := iconPolarity(decode("dsh.png", dshIconPNG)); got != 1 {
+		t.Fatalf("expected dsh.png polarity=1, got %d", got)
+	}
+	grokData, err := desktopIcons.ReadFile("assets/icons/grok-build.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := iconPolarity(decode("grok-build.png", grokData)); got != 1 {
+		t.Fatalf("expected grok-build.png polarity=1, got %d", got)
+	}
+
+	// Colored and dual-tone badge logos must keep original colors.
+	if got := iconPolarity(decode("antigravity.png", antigravityIconPNG)); got != 0 {
+		t.Fatalf("expected antigravity.png polarity=0, got %d", got)
+	}
+	if got := iconPolarity(decode("claude.png", claudeIconPNG)); got != 0 {
+		t.Fatalf("expected claude.png polarity=0, got %d", got)
+	}
+	for _, name := range []string{"opencode.png", "trae.png", "zcode.png", "codebuddy.png", "workbuddy.png", "qoder.png"} {
+		data, err := desktopIcons.ReadFile("assets/icons/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := iconPolarity(decode(name, data)); got != 0 {
+			t.Fatalf("expected %s polarity=0, got %d", name, got)
+		}
+	}
+
+	// Synthetic pure-black silhouette must report polarity=-1 and invert cleanly.
+	blackLogo := image.NewNRGBA(image.Rect(0, 0, 32, 32))
+	for y := 8; y < 24; y++ {
+		for x := 8; x < 24; x++ {
+			blackLogo.SetNRGBA(x, y, color.NRGBA{0, 0, 0, 255})
+		}
+	}
+	blackLogo.SetNRGBA(10, 10, color.NRGBA{0, 0, 0, 128})
+	if got := iconPolarity(blackLogo); got != -1 {
+		t.Fatalf("expected synthetic black logo polarity=-1, got %d", got)
+	}
+	inv := invertIconImage(blackLogo)
+	if c := inv.NRGBAAt(0, 0); c.A != 0 {
+		t.Fatalf("expected transparent corner preserved, got %+v", c)
+	}
+	if c := inv.NRGBAAt(12, 12); c != (color.NRGBA{255, 255, 255, 255}) {
+		t.Fatalf("expected inverted opaque white pixel, got %+v", c)
+	}
+	if c := inv.NRGBAAt(10, 10); c != (color.NRGBA{255, 255, 255, 128}) {
+		t.Fatalf("expected inverted semi-transparent pixel, got %+v", c)
 	}
 }
 

@@ -30,6 +30,7 @@ type app struct {
 	sources           []*harness
 	openSource        string
 	agentIcons        map[string]*ui.Bitmap
+	agentIconsLight   map[string]*ui.Bitmap
 	agentRects        []ui.Rect
 	agentRegions      []mygo.Rectangle
 	agentHits         []agentActionHit
@@ -47,6 +48,7 @@ type app struct {
 	captionSaveError  string
 	taskbar           taskbarSlot
 	pendingTaskbar    taskbarSlot
+	systemLight       bool
 	stackOpen         bool
 	stackActive       bool
 	stackBounds       ui.Rect
@@ -649,6 +651,7 @@ func main() {
 		}
 	}
 	a.cfg, a.loadErr = load()
+	a.systemLight = readSystemLightTheme()
 	a.captionShowTrans = a.cfg.CaptionTranslateEnabled
 	a.captions = newCaptionManager(a)
 	defer a.captions.stop()

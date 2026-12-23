@@ -193,6 +193,21 @@ func fullscreenForWindow(fg uintptr, ownPID uint32, ignoreList string) (fullscre
 	return fullscreenInfo{}, true
 }
 
+func readSystemLightTheme() bool {
+	k, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`, registry.QUERY_VALUE)
+	if err != nil {
+		return false
+	}
+	defer k.Close()
+	if v, _, err := k.GetIntegerValue("SystemUsesLightTheme"); err == nil {
+		return v != 0
+	}
+	if v, _, err := k.GetIntegerValue("AppsUseLightTheme"); err == nil {
+		return v != 0
+	}
+	return false
+}
+
 func readTaskbarExplorerFlags() (widgetsOn, centered bool) {
 	widgetsOn = true
 	centered = true

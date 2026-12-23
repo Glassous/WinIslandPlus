@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"image"
+	"image/color"
 	"io"
 	"math"
 	"os"
@@ -37,24 +38,106 @@ var antigravityIconPNG []byte
 //go:embed assets/icons/claude.png
 var claudeIconPNG []byte
 
-func decodeIconBitmap(data []byte) *ui.Bitmap {
+// iconPolarity classifies a transparent monochrome silhouette icon:
+//
+//	 1 = white/light silhouette (invert for light backgrounds)
+//	-1 = black/dark silhouette (invert for dark backgrounds)
+//	 0 = colored or dual-tone/badge icon (keep original on both backgrounds)
+func iconPolarity(img image.Image) int {
+	b := img.Bounds()
+	bw, bh := b.Dx(), b.Dy()
+	if bw <= 0 || bh <= 0 {
+		return 0
+	}
+	var total, opaque, colored, bright, dark int
+	stepX := max(1, bw/48)
+	stepY := max(1, bh/48)
+	for y := b.Min.Y; y < b.Max.Y; y += stepY {
+		for x := b.Min.X; x < b.Max.X; x += stepX {
+			r16, g16, b16, a16 := img.At(x, y).RGBA()
+			total++
+			if a16 < 0x8000 {
+				continue
+			}
+			opaque++
+			a := float64(a16)
+			r := clamp64(float64(r16)/a, 0, 1)
+			g := clamp64(float64(g16)/a, 0, 1)
+			bl := clamp64(float64(b16)/a, 0, 1)
+			if max(r, max(g, bl))-min(r, min(g, bl)) > 0.12 {
+				colored++
+			}
+			lum := 0.2126*r + 0.7152*g + 0.0722*bl
+			if lum > 0.75 {
+				bright++
+			} else if lum < 0.25 {
+				dark++
+			}
+		}
+	}
+	if total == 0 || opaque == 0 {
+		return 0
+	}
+	if float64(total-opaque)/float64(total) < 0.25 || float64(colored)/float64(opaque) > 0.05 {
+		return 0
+	}
+	if float64(bright)/float64(opaque) >= 0.90 && float64(dark)/float64(opaque) <= 0.02 {
+		return 1
+	}
+	if float64(dark)/float64(opaque) >= 0.90 && float64(bright)/float64(opaque) <= 0.02 {
+		return -1
+	}
+	return 0
+}
+
+func invertIconImage(img image.Image) *image.NRGBA {
+	b := img.Bounds()
+	dst := image.NewNRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			c := color.NRGBAModel.Convert(img.At(x, y)).(color.NRGBA)
+			if c.A > 0 {
+				c.R = 255 - c.R
+				c.G = 255 - c.G
+				c.B = 255 - c.B
+			}
+			dst.SetNRGBA(x-b.Min.X, y-b.Min.Y, c)
+		}
+	}
+	return dst
+}
+
+func decodeIconPair(data []byte) (darkBg, lightBg *ui.Bitmap) {
 	img, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
-		return nil
+		return nil, nil
 	}
-	return ui.NewBitmap(img)
+	bmp := ui.NewBitmap(img)
+	switch iconPolarity(img) {
+	case 1:
+		return bmp, ui.NewBitmap(invertIconImage(img))
+	case -1:
+		return ui.NewBitmap(invertIconImage(img)), bmp
+	default:
+		return bmp, bmp
+	}
 }
 
 func (a *app) loadAgentIcons() {
-	a.agentIcons = map[string]*ui.Bitmap{
-		sourceDsh:         decodeIconBitmap(dshIconPNG),
-		sourceCodex:       decodeIconBitmap(codexIconPNG),
-		sourceAntigravity: decodeIconBitmap(antigravityIconPNG),
-		sourceClaude:      decodeIconBitmap(claudeIconPNG),
+	a.agentIcons = make(map[string]*ui.Bitmap)
+	a.agentIconsLight = make(map[string]*ui.Bitmap)
+	put := func(id string, data []byte) {
+		darkBmp, lightBmp := decodeIconPair(data)
+		a.agentIcons[id] = darkBmp
+		a.agentIconsLight[id] = lightBmp
 	}
+	put(sourceDsh, dshIconPNG)
+	put(sourceCodex, codexIconPNG)
+	put(sourceAntigravity, antigravityIconPNG)
+	put(sourceClaude, claudeIconPNG)
 	for _, agent := range desktopAgents {
 		data, _ := desktopIcons.ReadFile("assets/icons/" + agent.icon + ".png")
-		a.agentIcons[agent.id] = decodeIconBitmap(data)
+		put(agent.id, data)
 	}
 }
 
@@ -63,6 +146,15 @@ func (a *app) agentIcon(source string) *ui.Bitmap {
 		return nil
 	}
 	return a.agentIcons[source]
+}
+
+func (a *app) agentIconThemed(source string, light bool) *ui.Bitmap {
+	if light && a.agentIconsLight != nil {
+		if ico := a.agentIconsLight[source]; ico != nil {
+			return ico
+		}
+	}
+	return a.agentIcon(source)
 }
 
 type agentSessionSummary struct {
@@ -170,38 +262,46 @@ func (w quotaWindows) mostUsed() *float64 {
 	return w.Quota5hUsed
 }
 
-func quotaColor(v *float64, fallback ui.Color) ui.Color {
+func quotaColorFor(v *float64, fallback ui.Color, th islandTheme) ui.Color {
 	if v == nil {
 		return fallback
 	}
 	if *v >= 90 {
-		return ui.Hex("#ff7a7a")
+		return th.quotaErr
 	}
 	if *v >= 70 {
-		return ui.Hex("#ffbf70")
+		return th.warn
 	}
-	return mint
+	return th.mint
+}
+
+func quotaColor(v *float64, fallback ui.Color) ui.Color {
+	return quotaColorFor(v, fallback, islandThemeFor(false))
+}
+
+func stageColorFor(stage string, th islandTheme) ui.Color {
+	switch stage {
+	case "waiting":
+		return th.warn
+	case "error":
+		return th.err
+	case "retrying":
+		return th.retrying
+	case "compacting":
+		return th.compacting
+	case "tool":
+		return th.tool
+	case "thinking":
+		return th.mint
+	case "done":
+		return th.done
+	default:
+		return th.idle
+	}
 }
 
 func stageColor(stage string) ui.Color {
-	switch stage {
-	case "waiting":
-		return ui.Hex("#ffbf70")
-	case "error":
-		return ui.Hex("#ff6b6b")
-	case "retrying":
-		return ui.Hex("#f59e0b")
-	case "compacting":
-		return ui.Hex("#c084fc")
-	case "tool":
-		return ui.Hex("#a78bfa")
-	case "thinking":
-		return mint
-	case "done":
-		return ui.Hex("#7dd3fc")
-	default:
-		return ui.Hex("#8a8a94")
-	}
+	return stageColorFor(stage, islandThemeFor(false))
 }
 
 func validQuotaPct(v *float64) bool {
@@ -269,11 +369,11 @@ func quotaWidgetWidth(cfg config, h *harness) float32 {
 	return pillRingSize
 }
 
-func drawQuotaBars(p *ui.Painter, x, cy, barW float32, h *harness, alpha float32) {
+func drawQuotaBarsThemed(p *ui.Painter, x, cy, barW float32, h *harness, alpha float32, th islandTheme) {
 	if h == nil || !h.hasQuotaRing() || barW <= 4 {
 		return
 	}
-	track := ui.Hex("#3a3a42").Alpha(alpha)
+	track := th.track.Alpha(alpha)
 	has5h := validQuotaPct(h.Quota5hUsed)
 	hasWeek := validQuotaPct(h.QuotaWeekUsed)
 
@@ -282,7 +382,7 @@ func drawQuotaBars(p *ui.Painter, x, cy, barW float32, h *harness, alpha float32
 		p.Fill(rect(x, by, barW, bh), track, r)
 		left := float32(max(0, min(1, 1-*used/100)))
 		if fw := barW * left; fw > 0.5 {
-			p.Fill(rect(x, by, max(bh, fw), bh), quotaColor(used, mint).Alpha(alpha), r)
+			p.Fill(rect(x, by, max(bh, fw), bh), quotaColorFor(used, th.mint, th).Alpha(alpha), r)
 		}
 	}
 
@@ -310,28 +410,36 @@ func drawQuotaBars(p *ui.Painter, x, cy, barW float32, h *harness, alpha float32
 	drawBar(cy-singleH/2, singleH, used)
 }
 
-func drawQuotaGraphic(p *ui.Painter, rightX, cy, w float32, cfg config, h *harness, alpha float32) float32 {
+func drawQuotaBars(p *ui.Painter, x, cy, barW float32, h *harness, alpha float32) {
+	drawQuotaBarsThemed(p, x, cy, barW, h, alpha, islandThemeFor(false))
+}
+
+func drawQuotaGraphicThemed(p *ui.Painter, rightX, cy, w float32, cfg config, h *harness, alpha float32, th islandTheme) float32 {
 	if h == nil || !h.quotaSlot() {
 		return 0
 	}
 	if !h.hasQuotaRing() {
-		p.Text(rightX-(w+measure(p, "--", 11))/2, cy-7, "--", 11, dim.Alpha(alpha))
+		p.Text(rightX-(w+measure(p, "--", 11))/2, cy-7, "--", 11, th.textSub.Alpha(alpha))
 		return w
 	}
 	if cfg.QuotaStyle == quotaStyles[1] {
-		drawQuotaBars(p, rightX-w, cy, w, h, alpha)
+		drawQuotaBarsThemed(p, rightX-w, cy, w, h, alpha, th)
 		return w
 	}
-	drawQuotaRing(p, rightX-pillRingSize/2, cy, pillRingRadius, h, alpha)
+	drawQuotaRingThemed(p, rightX-pillRingSize/2, cy, pillRingRadius, h, alpha, th)
 	return pillRingSize
 }
 
-func drawQuotaRing(p *ui.Painter, cx, cy, r float32, h *harness, alpha float32) {
+func drawQuotaGraphic(p *ui.Painter, rightX, cy, w float32, cfg config, h *harness, alpha float32) float32 {
+	return drawQuotaGraphicThemed(p, rightX, cy, w, cfg, h, alpha, islandThemeFor(false))
+}
+
+func drawQuotaRingThemed(p *ui.Painter, cx, cy, r float32, h *harness, alpha float32, th islandTheme) {
 	if h == nil || !h.hasQuotaRing() {
 		return
 	}
 	const strokeW float32 = 2
-	track := ui.Hex("#3a3a42").Alpha(alpha)
+	track := th.track.Alpha(alpha)
 	has5h := validQuotaPct(h.Quota5hUsed)
 	hasWeek := validQuotaPct(h.QuotaWeekUsed)
 
@@ -344,13 +452,13 @@ func drawQuotaRing(p *ui.Painter, cx, cy, r float32, h *harness, alpha float32) 
 		left5h := float32(max(0, min(1, 1-*h.Quota5hUsed/100)))
 		strokeArc(p, cx, cy, r, halfStartTop, halfSweep, strokeW, track)
 		if left5h > 0 {
-			strokeArc(p, cx, cy, r, halfStartTop, halfSweep*left5h, strokeW, quotaColor(h.Quota5hUsed, mint).Alpha(alpha))
+			strokeArc(p, cx, cy, r, halfStartTop, halfSweep*left5h, strokeW, quotaColorFor(h.Quota5hUsed, th.mint, th).Alpha(alpha))
 		}
 
 		leftWeek := float32(max(0, min(1, 1-*h.QuotaWeekUsed/100)))
 		strokeArc(p, cx, cy, r, halfStartBot, -halfSweep, strokeW, track)
 		if leftWeek > 0 {
-			strokeArc(p, cx, cy, r, halfStartBot, -halfSweep*leftWeek, strokeW, quotaColor(h.QuotaWeekUsed, mint).Alpha(alpha))
+			strokeArc(p, cx, cy, r, halfStartBot, -halfSweep*leftWeek, strokeW, quotaColorFor(h.QuotaWeekUsed, th.mint, th).Alpha(alpha))
 		}
 		return
 	}
@@ -369,8 +477,12 @@ func drawQuotaRing(p *ui.Painter, cx, cy, r float32, h *harness, alpha float32) 
 	left := float32(max(0, min(1, 1-*used/100)))
 	strokeArc(p, cx, cy, r, -90, 360, strokeW, track)
 	if left > 0 {
-		strokeArc(p, cx, cy, r, -90, 360*left, strokeW, quotaColor(used, mint).Alpha(alpha))
+		strokeArc(p, cx, cy, r, -90, 360*left, strokeW, quotaColorFor(used, th.mint, th).Alpha(alpha))
 	}
+}
+
+func drawQuotaRing(p *ui.Painter, cx, cy, r float32, h *harness, alpha float32) {
+	drawQuotaRingThemed(p, cx, cy, r, h, alpha, islandThemeFor(false))
 }
 
 func (h harness) desktop() bool {
@@ -1631,6 +1743,12 @@ func (a *app) islandSurfaceColor(cfg config) ui.Color {
 		op = 1.0
 	}
 	op = clamp32(op, 0.55, 1.0)
+	if a.isLightTheme(cfg) {
+		if cfg.TaskbarBgMatch {
+			return ui.Hex("#f6f7f9").Alpha(min(op, 0.88))
+		}
+		return ui.Hex("#fbfbfc").Alpha(op)
+	}
 	if a.isTaskbarModeNow(cfg) && cfg.TaskbarBgMatch {
 		return ui.Hex("#16161a").Alpha(min(op, 0.88))
 	}
@@ -1638,8 +1756,9 @@ func (a *app) islandSurfaceColor(cfg config) ui.Color {
 }
 
 func (a *app) drawAgentPillContent(p *ui.Painter, h *harness, ico *ui.Bitmap, r ui.Rect, cfg config, mode string, alpha, naturalW float32, needPulse bool, pulse float32) {
+	th := a.islandTheme(cfg)
 	cy := r.Y + r.H/2
-	dot := stageColor(h.Stage)
+	dot := stageColorFor(h.Stage, th)
 	spec := effectivePillSpec(mode, cfg, h)
 	primary, secondary := h.specMetrics(spec)
 	showIcon := ico != nil && spec.Icon && alpha > 0.2
@@ -1689,13 +1808,13 @@ func (a *app) drawAgentPillContent(p *ui.Painter, h *harness, ico *ui.Bitmap, r 
 	}
 	rightX := r.X + r.W - pillPadX
 	if showGraph {
-		usedW := drawQuotaGraphic(p, rightX, cy, gw, cfg, h, alpha)
+		usedW := drawQuotaGraphicThemed(p, rightX, cy, gw, cfg, h, alpha, th)
 		rightX -= usedW + pillRingGap
 	}
 	if secondary != "" {
-		sc := dim.Alpha(alpha)
+		sc := th.textSub.Alpha(alpha)
 		if strings.Contains(secondary, "!") {
-			sc = ui.Hex("#ffbf70").Alpha(alpha)
+			sc = th.warn.Alpha(alpha)
 		}
 		tw := measure(p, secondary, 10.5)
 		if rightX-tw >= px-1 && (primary == "" || rightX-tw >= px+pillSecGap+measure(p, primary, 11.5)-1) {
@@ -1704,7 +1823,7 @@ func (a *app) drawAgentPillContent(p *ui.Painter, h *harness, ico *ui.Bitmap, r 
 		}
 	}
 	if primary != "" && rightX > px+4 {
-		tc := white.Alpha(alpha)
+		tc := th.text.Alpha(alpha)
 		if spec.Stage {
 			tc = dot.Alpha(alpha)
 		} else if spec.QuotaText && !spec.Context {
@@ -1712,7 +1831,7 @@ func (a *app) drawAgentPillContent(p *ui.Painter, h *harness, ico *ui.Bitmap, r 
 			if used == nil && h.periodUsage != nil {
 				used = &h.periodUsage.used
 			}
-			tc = quotaColor(used, white).Alpha(alpha)
+			tc = quotaColorFor(used, th.text, th).Alpha(alpha)
 		}
 		p.Clip(rect(px, r.Y, max(0, rightX-px), r.H), 0, func() {
 			p.Text(px, cy-8, primary, 11.5, tc)
@@ -1724,19 +1843,27 @@ func (a *app) drawStackedCard(p *ui.Painter, h *harness, ico *ui.Bitmap, r ui.Re
 	if h == nil || r.W <= 1 || r.H <= 1 {
 		return
 	}
+	th := a.islandTheme(cfg)
 	rad := min(r.H/2, radius)
 	sc := float32(max(0.84, 1.0-0.05*float32(depth)))
 	cx, cy := r.X+r.W/2, r.Y+r.H/2
 	bg := a.islandSurfaceColor(cfg)
 	if depth > 0 {
-		bg = bg.MixOklab(ui.Hex("#1e1e24"), min(0.45, float32(depth)*0.16))
+		bg = bg.MixOklab(th.stackBgMix, min(0.45, float32(depth)*0.16))
+	}
+	shadowAlpha := float32(0.36)
+	if th.light {
+		shadowAlpha = 0.14
+	}
+	borderCol := th.tint.Alpha(0.16)
+	if th.light {
+		borderCol = th.border
 	}
 	p.Transform(ui.Scaling(sc, sc), cx, cy, func() {
 		if depth < 3 {
-			p.Shadow(r, rad, -1, 1, 6, 0, ui.RGBA(0, 0, 0, 0.36))
+			p.Shadow(r, rad, -1, 1, 6, 0, ui.RGBA(0, 0, 0, shadowAlpha))
 		}
 		p.Fill(r, bg, rad)
-		borderCol := white.Alpha(0.16)
 		if isFront && anyAlert {
 			borderCol = alertColor.Alpha(0.55 + 0.35*pulse)
 		}
@@ -1747,15 +1874,15 @@ func (a *app) drawStackedCard(p *ui.Painter, h *harness, ico *ui.Bitmap, r ui.Re
 		}
 		if isFront && anyAlert {
 			p.Fill(rect(r.X+r.W-9, r.Y+2, 7, 7), alertColor.Alpha(0.75+0.25*pulse), 3.5)
-			p.Stroke(rect(r.X+r.W-9, r.Y+2, 7, 7), black, 3.5, 1)
+			p.Stroke(rect(r.X+r.W-9, r.Y+2, 7, 7), th.dotOutline, 3.5, 1)
 		}
 		if isFront && overflow > 0 {
 			badge := fmt.Sprintf("+%d", overflow)
 			bw := measure(p, badge, 8.5) + 6
 			br := rect(r.X+r.W-bw+4, r.Y+r.H-12, bw, 12)
-			p.Fill(br, ui.Hex("#27272d"), 6)
-			p.Stroke(br, white.Alpha(0.18), 6, 0.8)
-			p.Text(br.X+3, br.Y+0.8, badge, 8.5, white)
+			p.Fill(br, th.badgeBg, 6)
+			p.Stroke(br, th.tint.Alpha(0.18), 6, 0.8)
+			p.Text(br.X+3, br.Y+0.8, badge, 8.5, th.text)
 		}
 	})
 }
@@ -1767,11 +1894,12 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph, nat
 	var hits []agentActionHit
 	now := time.Now()
 	cfg := a.layout()
+	th := a.islandTheme(cfg)
 	rad := min(r.H/2, radius)
 	bg := a.islandSurfaceColor(cfg)
 	p.Fill(r, bg, rad)
-	if a.isTaskbarModeNow(cfg) && cfg.TaskbarBgMatch && morph < 0.7 {
-		p.Stroke(r, white.Alpha(0.11), rad, 1)
+	if (a.isTaskbarModeNow(cfg) && cfg.TaskbarBgMatch || th.light) && morph < 0.7 {
+		p.Stroke(r, th.border, rad, 1)
 	}
 	var pending *pendingApproval
 	if a.bridge != nil {
@@ -1779,13 +1907,13 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph, nat
 	}
 	needPulse := (h.Stage == "waiting" || h.Stage == "error" || h.Stage == "retrying" || pending != nil) && (a.alerts == nil || !a.alerts.isDismissed(h) || pending != nil)
 	pulse := float32(0.5 + 0.5*math.Sin(float64(now.UnixNano())/1e9*5.2))
+	dot := stageColorFor(h.Stage, th)
 	if needPulse && morph < 0.7 {
-		p.Stroke(r, stageColor(h.Stage).Alpha(0.28+0.36*pulse), rad, 1.2)
+		p.Stroke(r, dot.Alpha(0.28+0.36*pulse), rad, 1.2)
 	}
 
 	p.Clip(r, rad, func() {
-		dot := stageColor(h.Stage)
-		ico := a.agentIcon(h.Source)
+		ico := a.agentIconThemed(h.Source, th.light)
 
 		// Compact pill layer (fades out as morph increases).
 		if morph < 0.7 {
@@ -1802,11 +1930,11 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph, nat
 
 			// Subtle top hairline border glow when waiting or error.
 			if pending != nil {
-				p.Stroke(r, ui.Hex("#ffbf70").Alpha(0.45*alpha), rad, 1.2)
+				p.Stroke(r, th.warn.Alpha(0.45*alpha), rad, 1.2)
 			} else if h.Stage == "error" {
-				p.Stroke(r, ui.Hex("#ff6b6b").Alpha(0.35*alpha), rad, 1)
+				p.Stroke(r, th.err.Alpha(0.35*alpha), rad, 1)
 			} else {
-				p.Stroke(r, white.Alpha(0.08*alpha), rad, 1)
+				p.Stroke(r, th.cardBorder.Alpha(alpha), rad, 1)
 			}
 
 			// Row 1: icon + status dot + stage + tool/model + source badge
@@ -1818,7 +1946,7 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph, nat
 			p.Fill(rect(hx, y+5.5, 8.5, 8.5), dot.Alpha(alpha), 4.25)
 			hx += 14
 			title := h.label()
-			p.Text(hx, y-0.5, title, 14.5, white.Alpha(alpha))
+			p.Text(hx, y-0.5, title, 14.5, th.text.Alpha(alpha))
 			tw := measure(p, title, 14.5)
 
 			badgeText := h.sourceLabel()
@@ -1828,21 +1956,35 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph, nat
 			bw := measure(p, badgeText, 10) + 12
 			bx := rightEdge - bw
 			badge := rect(bx, y+1, bw, 18)
-			p.Fill(badge, white.Alpha(0.09*alpha), 5)
-			p.Text(badge.X+6, badge.Y+2, badgeText, 10, ui.Hex("#d4d4da").Alpha(alpha))
+			p.Fill(badge, th.tint.Alpha(0.08*alpha), 5)
+			badgeTextCol := ui.Hex("#d4d4da")
+			chipTextCol := ui.Hex("#d0d0d8")
+			metaCol := ui.Hex("#9c9ca6")
+			modelCol := ui.Hex("#8c8c96")
+			rcTextCol := ui.Hex("#a0a0aa")
+			ctxCol := ui.Hex("#a8a8b2")
+			if th.light {
+				badgeTextCol = th.textSub
+				chipTextCol = th.text
+				metaCol = th.textSub
+				modelCol = th.textMuted
+				rcTextCol = th.textSub
+				ctxCol = th.textSub
+			}
+			p.Text(badge.X+6, badge.Y+2, badgeText, 10, badgeTextCol.Alpha(alpha))
 
 			chipX := hx + tw + 7
 			maxChipW := max(0, bx-7-chipX)
 			if h.Tool != "" && maxChipW > 28 {
 				toolW := min(maxChipW, min(118, measure(p, h.Tool, 10)+12))
 				chip := rect(chipX, y+1, toolW, 18)
-				p.Fill(chip, white.Alpha(0.09*alpha), 5)
+				p.Fill(chip, th.tint.Alpha(0.08*alpha), 5)
 				p.Clip(chip, 5, func() {
-					p.Text(chip.X+6, chip.Y+2, h.Tool, 10, ui.Hex("#d0d0d8").Alpha(alpha))
+					p.Text(chip.X+6, chip.Y+2, h.Tool, 10, chipTextCol.Alpha(alpha))
 				})
 			} else if h.Model != "" && maxChipW > 28 {
 				p.Clip(rect(chipX, y+1, maxChipW, 18), 0, func() {
-					p.Text(chipX, y+2.5, h.Model, 10.5, ui.Hex("#8c8c96").Alpha(alpha))
+					p.Text(chipX, y+2.5, h.Model, 10.5, modelCol.Alpha(alpha))
 				})
 			}
 			y += 22
@@ -1869,14 +2011,14 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph, nat
 				if rightChip != "" {
 					rcW = measure(p, rightChip, 9.5) + 10
 					rcRect := rect(rightEdge-rcW, y+1, rcW, 15)
-					p.Fill(rcRect, white.Alpha(0.07*alpha), 4)
-					p.Text(rcRect.X+5, rcRect.Y+1.5, rightChip, 9.5, ui.Hex("#a0a0aa").Alpha(alpha))
+					p.Fill(rcRect, th.tint.Alpha(0.065*alpha), 4)
+					p.Text(rcRect.X+5, rcRect.Y+1.5, rightChip, 9.5, rcTextCol.Alpha(alpha))
 					rcW += 6
 				}
 				if len(meta) > 0 {
 					lineText := strings.Join(meta, " · ")
 					p.Clip(rect(x, y, max(0, innerW-rcW), 16), 0, func() {
-						p.Text(x, y+1, lineText, 10.5, ui.Hex("#9c9ca6").Alpha(alpha))
+						p.Text(x, y+1, lineText, 10.5, metaCol.Alpha(alpha))
 					})
 				}
 				y += 19
@@ -1885,8 +2027,8 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph, nat
 			// Approval Banner (real-time interactive Hook permission!)
 			if pending != nil {
 				banner := rect(x, y+2, innerW, 50)
-				p.Fill(banner, ui.Hex("#ffbf70").Alpha(0.11*alpha), 9)
-				p.Stroke(banner, ui.Hex("#ffbf70").Alpha(0.38*alpha), 9, 1)
+				p.Fill(banner, th.warn.Alpha(0.11*alpha), 9)
+				p.Stroke(banner, th.warn.Alpha(0.38*alpha), 9, 1)
 				totalDur := pending.Deadline.Sub(pending.CreatedAt)
 				rem := pending.Deadline.Sub(now)
 				frac := float32(0)
@@ -1895,9 +2037,9 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph, nat
 				}
 				// Countdown progress strip along top edge of banner.
 				barRect := rect(banner.X+8, banner.Y+4, (banner.W-16)*frac, 2)
-				p.Fill(rect(banner.X+8, banner.Y+4, banner.W-16, 2), white.Alpha(0.08*alpha), 1)
+				p.Fill(rect(banner.X+8, banner.Y+4, banner.W-16, 2), th.tint.Alpha(0.08*alpha), 1)
 				if barRect.W > 0.5 {
-					p.Fill(barRect, ui.Hex("#ffbf70").Alpha(0.9*alpha), 1)
+					p.Fill(barRect, th.warn.Alpha(0.9*alpha), 1)
 				}
 				promptText := pending.Summary
 				if promptText == "" {
@@ -1907,12 +2049,18 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph, nat
 					promptText = pending.ToolName + ": " + promptText
 				}
 				p.Clip(rect(banner.X+8, banner.Y+8, banner.W-16, 16), 0, func() {
-					p.Text(banner.X+8, banner.Y+8, promptText, 10.5, white.Alpha(0.94*alpha))
+					p.Text(banner.X+8, banner.Y+8, promptText, 10.5, th.text.Alpha(0.94*alpha))
 				})
 
 				by := banner.Y + 25
 				remText := fmt.Sprintf("%ds", max(0, int(math.Ceil(rem.Seconds()))))
-				p.Text(banner.X+8, by+3.5, remText+" 后交回原窗口", 9.5, ui.Hex("#d9b478").Alpha(0.88*alpha))
+				remCol := ui.Hex("#d9b478")
+				allowFg, denyFg, fbFg := ui.Hex("#86f3ca"), ui.Hex("#fca5a5"), ui.Hex("#dcdce4")
+				if th.light {
+					remCol = th.warn
+					allowFg, denyFg, fbFg = th.mint, th.err, th.text
+				}
+				p.Text(banner.X+8, by+3.5, remText+" 后交回原窗口", 9.5, remCol.Alpha(0.88*alpha))
 
 				// Right-aligned Allow / Deny / Original Window translucent glass pills.
 				btnDefs := []struct {
@@ -1921,9 +2069,9 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph, nat
 					hoverBorder             ui.Color
 					w                       float32
 				}{
-					{"allow", "允许", ui.Hex("#34d399").Alpha(0.14), ui.Hex("#34d399").Alpha(0.24), ui.Hex("#34d399").Alpha(0.28), ui.Hex("#86f3ca"), ui.Hex("#34d399").Alpha(0.46), 46},
-					{"deny", "拒绝", ui.Hex("#f87171").Alpha(0.13), ui.Hex("#f87171").Alpha(0.22), ui.Hex("#f87171").Alpha(0.26), ui.Hex("#fca5a5"), ui.Hex("#f87171").Alpha(0.44), 46},
-					{"fallback", "原窗口", white.Alpha(0.06), white.Alpha(0.12), white.Alpha(0.09), ui.Hex("#dcdce4"), white.Alpha(0.18), 52},
+					{"allow", "允许", ui.Hex("#34d399").Alpha(0.14), ui.Hex("#34d399").Alpha(0.24), ui.Hex("#34d399").Alpha(0.28), allowFg, ui.Hex("#34d399").Alpha(0.46), 46},
+					{"deny", "拒绝", ui.Hex("#f87171").Alpha(0.13), ui.Hex("#f87171").Alpha(0.22), ui.Hex("#f87171").Alpha(0.26), denyFg, ui.Hex("#f87171").Alpha(0.44), 46},
+					{"fallback", "原窗口", th.tint.Alpha(0.06), th.tint.Alpha(0.12), th.tint.Alpha(0.09), fbFg, th.tint.Alpha(0.18), 52},
 				}
 				curRight := banner.X + banner.W - 8
 				for idx := len(btnDefs) - 1; idx >= 0; idx-- {
@@ -1934,7 +2082,7 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph, nat
 					fgCol := bd.fg
 					if hover {
 						fillCol, strokeCol = bd.hoverBg, bd.hoverBorder
-						fgCol = fgCol.MixOklab(white, 0.25)
+						fgCol = fgCol.MixOklab(th.tint, 0.20)
 					}
 					p.Fill(br, fillCol.Alpha(alpha), 10)
 					p.Stroke(br, strokeCol.Alpha(alpha), 10, 1)
@@ -1945,17 +2093,17 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph, nat
 				}
 				y += 56
 			} else if h.hasInfoStrip() {
-				stripCol := ui.Hex("#ffbf70")
+				stripCol := th.warn
 				stripTxt := h.PendingSummary
 				if h.Stage == "error" || (h.LastError != "" && h.Stage != "waiting") {
-					stripCol = ui.Hex("#ff6b6b")
+					stripCol = th.err
 					if h.LastError != "" {
 						stripTxt = h.LastError
 					} else {
 						stripTxt = "运行异常，请检查原窗口"
 					}
 				} else if h.Stage == "compacting" {
-					stripCol = ui.Hex("#c084fc")
+					stripCol = th.compacting
 					if stripTxt == "" {
 						stripTxt = "正在压缩上下文…"
 					}
@@ -1963,8 +2111,12 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph, nat
 				strip := rect(x, y+2, innerW, 20)
 				p.Fill(strip, stripCol.Alpha(0.12*alpha), 6)
 				p.Stroke(strip, stripCol.Alpha(0.28*alpha), 6, 1)
+				stripFg := stripCol.MixOklab(white, 0.35)
+				if th.light {
+					stripFg = stripCol
+				}
 				p.Clip(rect(strip.X+8, strip.Y+2, strip.W-16, 16), 0, func() {
-					p.Text(strip.X+8, strip.Y+2.5, stripTxt, 10, stripCol.MixOklab(white, 0.35).Alpha(alpha))
+					p.Text(strip.X+8, strip.Y+2.5, stripTxt, 10, stripFg.Alpha(alpha))
 				})
 				y += 25
 			}
@@ -1978,10 +2130,10 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph, nat
 			if h.desktop() && h.tokens() == 0 {
 				metrics = "Token 用量 --"
 			}
-			p.Text(x, y, metrics, 10.5, dim.Alpha(alpha))
+			p.Text(x, y, metrics, 10.5, th.textSub.Alpha(alpha))
 			if money := h.money(); money != "" {
 				mw := measure(p, money, 10.5)
-				p.Text(rightEdge-mw, y, money, 10.5, white.Alpha(0.88*alpha))
+				p.Text(rightEdge-mw, y, money, 10.5, th.text.Alpha(0.88*alpha))
 			}
 			y += 19
 
@@ -1995,12 +2147,15 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph, nat
 					}
 					cr := rect(cx, y+1, cw, 16)
 					tc := ui.Hex("#b8b8c2")
-					if strings.HasPrefix(ch, "+") {
-						tc = mint
-					} else if strings.HasPrefix(ch, "待办") {
-						tc = ui.Hex("#7dd3fc")
+					if th.light {
+						tc = th.textSub
 					}
-					p.Fill(cr, white.Alpha(0.06*alpha), 4)
+					if strings.HasPrefix(ch, "+") {
+						tc = th.mint
+					} else if strings.HasPrefix(ch, "待办") {
+						tc = th.done
+					}
+					p.Fill(cr, th.tint.Alpha(0.06*alpha), 4)
 					p.Text(cr.X+5, cr.Y+2, ch, 9.5, tc.Alpha(alpha))
 					cx += cw + 5
 				}
@@ -2013,14 +2168,14 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph, nat
 			if ctxStr == "" {
 				ctxStr = "上下文 --"
 			}
-			p.Text(x, y, ctxStr, 10.5, ui.Hex("#a8a8b2").Alpha(alpha))
+			p.Text(x, y, ctxStr, 10.5, ctxCol.Alpha(alpha))
 
 			if h.Source == sourceGrok && h.Quota5hUsed == nil && h.QuotaWeekUsed != nil {
 				info := "周剩余 " + remainingPct(h.QuotaWeekUsed)
 				if cd := formatResetCountdown(h.QuotaWeekReset, now); cd != "" {
 					info += " (" + cd + ")"
 				}
-				p.Text(rightEdge-measure(p, info, 10.5), y, info, 10.5, quotaColor(h.QuotaWeekUsed, dim).Alpha(alpha))
+				p.Text(rightEdge-measure(p, info, 10.5), y, info, 10.5, quotaColorFor(h.QuotaWeekUsed, th.textSub, th).Alpha(alpha))
 				y += 20
 			} else if h.desktop() && !h.hasQuota() {
 				info := h.periodLabel()
@@ -2029,18 +2184,18 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph, nat
 						info += " (" + cd + ")"
 					}
 				}
-				color := dim
+				color := th.textSub
 				if h.periodUsage != nil {
-					color = quotaColor(&h.periodUsage.used, dim)
+					color = quotaColorFor(&h.periodUsage.used, th.textSub, th)
 				}
 				p.Text(rightEdge-measure(p, info, 10.5), y, info, 10.5, color.Alpha(alpha))
 				y += 20
 			} else {
 				drawQuota := func(label string, w quotaWindows, qy float32) {
 					if label != "" {
-						p.Text(x, qy, label, 10.5, dim.Alpha(alpha))
+						p.Text(x, qy, label, 10.5, th.textSub.Alpha(alpha))
 					}
-					color := ui.Hex("#a8a8b2")
+					color := ctxCol
 					week := "周 " + remainingPct(w.QuotaWeekUsed)
 					if w.QuotaWeekUsed != nil && w.QuotaWeekReset > 0 {
 						if cd := formatResetCountdown(w.QuotaWeekReset, now); cd != "" {
@@ -2056,9 +2211,9 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph, nat
 					weekX := rightEdge - measure(p, week, 10)
 					sep := " · "
 					sepX := weekX - measure(p, sep, 10)
-					p.Text(weekX, qy, week, 10, quotaColor(w.QuotaWeekUsed, color).Alpha(alpha))
+					p.Text(weekX, qy, week, 10, quotaColorFor(w.QuotaWeekUsed, color, th).Alpha(alpha))
 					p.Text(sepX, qy, sep, 10, color.Alpha(alpha))
-					p.Text(sepX-measure(p, short, 10), qy, short, 10, quotaColor(w.Quota5hUsed, color).Alpha(alpha))
+					p.Text(sepX-measure(p, short, 10), qy, short, 10, quotaColorFor(w.Quota5hUsed, color, th).Alpha(alpha))
 				}
 				if h.quotaGroup != "" {
 					y += 21
@@ -2071,7 +2226,7 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph, nat
 				y += 20
 			}
 
-			// Action Dock (unified obsidian glass footer with borderless ghost actions)
+			// Action Dock (unified glass footer with borderless ghost actions)
 			showSessions := a.sessionsMenuOpen == h.Source && len(h.Sessions) > 1
 			y += 13
 			type tbBtn struct{ kind, label string }
@@ -2122,11 +2277,11 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph, nat
 				Angle: 180,
 				Oklab: true,
 				Stops: []ui.GradientStop{
-					{Color: white.Alpha(0.044 * alpha), At: 0},
-					{Color: white.Alpha(0.024 * alpha), At: 1},
+					{Color: th.tint.Alpha(0.044 * alpha), At: 0},
+					{Color: th.tint.Alpha(0.024 * alpha), At: 1},
 				},
 			}, dockRad)
-			p.Stroke(dockRect, white.Alpha(0.055*alpha), dockRad, 1)
+			p.Stroke(dockRect, th.tint.Alpha(0.055*alpha), dockRad, 1)
 
 			textWidths := make([]float32, n)
 			contentWidths := make([]float32, n)
@@ -2171,7 +2326,7 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph, nat
 				isSessOpen := b.kind == "sessions" && showSessions
 				hover := a.hoverHit == hk
 
-				// Surface & foreground colors melted harmoniously into obsidian #09090b.
+				// Surface & foreground colors melted harmoniously into card background.
 				var bgTop, bgBot, strokeCol ui.Color
 				hasBg, hasStroke := false, false
 				tc := ui.Hex("#aeaeba")
@@ -2180,35 +2335,58 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph, nat
 					tc = ui.Hex("#8c8c98")
 					ic = ui.Hex("#80808c")
 				}
+				if th.light {
+					tc = th.textSub
+					ic = th.textSub
+					if isDismiss {
+						tc = th.textMuted
+						ic = th.textMuted
+					}
+				}
 				switch {
 				case isCopied:
 					hasBg, hasStroke = true, true
-					bgTop, bgBot = mint.Alpha(0.14*alpha), mint.Alpha(0.09*alpha)
-					strokeCol = mint.Alpha(0.20 * alpha)
-					tc, ic = ui.Hex("#a6f3d8"), mint
+					bgTop, bgBot = th.mint.Alpha(0.14*alpha), th.mint.Alpha(0.09*alpha)
+					strokeCol = th.mint.Alpha(0.20 * alpha)
+					tc, ic = th.mint, th.mint
+					if !th.light {
+						tc = ui.Hex("#a6f3d8")
+					}
 				case isSessOpen:
 					hasBg, hasStroke = true, true
-					bgTop, bgBot = white.Alpha(0.125*alpha), white.Alpha(0.085*alpha)
-					strokeCol = white.Alpha(0.10 * alpha)
-					tc, ic = white, ui.Hex("#e4e4ec")
+					bgTop, bgBot = th.tint.Alpha(0.125*alpha), th.tint.Alpha(0.085*alpha)
+					strokeCol = th.tint.Alpha(0.10 * alpha)
+					tc, ic = th.text, th.text
+					if !th.light {
+						ic = ui.Hex("#e4e4ec")
+					}
 				case isPrimary && hover:
 					hasBg, hasStroke = true, true
-					bgTop, bgBot = white.Alpha(0.155*alpha), white.Alpha(0.105*alpha)
-					strokeCol = white.Alpha(0.11 * alpha)
-					tc, ic = white, white
+					bgTop, bgBot = th.tint.Alpha(0.155*alpha), th.tint.Alpha(0.105*alpha)
+					strokeCol = th.tint.Alpha(0.11 * alpha)
+					tc, ic = th.text, th.text
 				case isPrimary:
 					hasBg, hasStroke = true, true
-					bgTop, bgBot = white.Alpha(0.088*alpha), white.Alpha(0.056*alpha)
-					strokeCol = white.Alpha(0.065 * alpha)
-					tc, ic = ui.Hex("#ededf3"), ui.Hex("#d4d4de")
+					bgTop, bgBot = th.tint.Alpha(0.088*alpha), th.tint.Alpha(0.056*alpha)
+					strokeCol = th.tint.Alpha(0.065 * alpha)
+					tc, ic = th.text, th.text
+					if !th.light {
+						tc, ic = ui.Hex("#ededf3"), ui.Hex("#d4d4de")
+					}
 				case hover && isDismiss:
 					hasBg = true
-					bgTop, bgBot = white.Alpha(0.085*alpha), white.Alpha(0.06*alpha)
-					tc, ic = ui.Hex("#e8e8f0"), ui.Hex("#d8d8e2")
+					bgTop, bgBot = th.tint.Alpha(0.085*alpha), th.tint.Alpha(0.06*alpha)
+					tc, ic = th.text, th.text
+					if !th.light {
+						tc, ic = ui.Hex("#e8e8f0"), ui.Hex("#d8d8e2")
+					}
 				case hover:
 					hasBg = true
-					bgTop, bgBot = white.Alpha(0.105*alpha), white.Alpha(0.072*alpha)
-					tc, ic = white, ui.Hex("#ececf4")
+					bgTop, bgBot = th.tint.Alpha(0.105*alpha), th.tint.Alpha(0.072*alpha)
+					tc, ic = th.text, th.text
+					if !th.light {
+						ic = ui.Hex("#ececf4")
+					}
 				}
 				if hasBg {
 					p.FillGradient(br, ui.LinearGradient{
@@ -2252,8 +2430,12 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph, nat
 				tot := dotSz + 4.5 + tw
 				tx := x + (innerW-tot)/2
 				ty := tbY + tbH + 3
-				p.Fill(rect(tx, ty+3.5, dotSz, dotSz), mint.Alpha(0.9*alpha), dotSz/2)
-				p.Text(tx+dotSz+4.5, ty, a.toastMsg, 9.5, ui.Hex("#b8f3df").Alpha(0.92*alpha))
+				toastCol := ui.Hex("#b8f3df")
+				if th.light {
+					toastCol = th.mint
+				}
+				p.Fill(rect(tx, ty+3.5, dotSz, dotSz), th.mint.Alpha(0.9*alpha), dotSz/2)
+				p.Text(tx+dotSz+4.5, ty, a.toastMsg, 9.5, toastCol.Alpha(0.92*alpha))
 			}
 
 			// Inline multi-session switcher list (when toggled open)
@@ -2261,8 +2443,8 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph, nat
 				maxRows := min(4, len(h.Sessions))
 				boxH := float32(maxRows)*22 + 6
 				listBox := rect(x, y+1, innerW, boxH)
-				p.Fill(listBox, white.Alpha(0.035*alpha), dockRad)
-				p.Stroke(listBox, white.Alpha(0.055*alpha), dockRad, 1)
+				p.Fill(listBox, th.tint.Alpha(0.035*alpha), dockRad)
+				p.Stroke(listBox, th.tint.Alpha(0.055*alpha), dockRad, 1)
 				ry := listBox.Y + 3
 				for i := 0; i < maxRows; i++ {
 					s := h.Sessions[i]
@@ -2270,16 +2452,16 @@ func (a *app) drawAgent(p *ui.Painter, h *harness, r ui.Rect, radius, morph, nat
 					hk := "select_session|" + s.ID
 					selected := s.ID != "" && s.ID == h.SessionID
 					if selected {
-						p.Fill(rowR, white.Alpha(0.085*alpha), 7)
+						p.Fill(rowR, th.tint.Alpha(0.085*alpha), 7)
 					} else if a.hoverHit == hk {
-						p.Fill(rowR, white.Alpha(0.06*alpha), 7)
+						p.Fill(rowR, th.tint.Alpha(0.06*alpha), 7)
 					}
-					p.Fill(rect(rowR.X+7, rowR.Y+7, 6, 6), stageColor(s.Stage).Alpha(alpha), 3)
+					p.Fill(rect(rowR.X+7, rowR.Y+7, 6, 6), stageColorFor(s.Stage, th).Alpha(alpha), 3)
 					rel := formatRelativeTime(s.UpdatedAtMs, now)
 					relW := measure(p, rel, 9.5)
-					p.Text(rowR.X+rowR.W-7-relW, rowR.Y+3.5, rel, 9.5, dim.Alpha(alpha))
+					p.Text(rowR.X+rowR.W-7-relW, rowR.Y+3.5, rel, 9.5, th.textSub.Alpha(alpha))
 					p.Clip(rect(rowR.X+18, rowR.Y+2, max(0, rowR.W-31-relW), 16), 0, func() {
-						p.Text(rowR.X+18, rowR.Y+3, s.Title, 10, white.Alpha((0.76+0.22*b2f(selected))*alpha))
+						p.Text(rowR.X+18, rowR.Y+3, s.Title, 10, th.text.Alpha((0.76+0.22*b2f(selected))*alpha))
 					})
 					hits = append(hits, agentActionHit{kind: "select_session", source: h.Source, id: s.ID, rect: rowR})
 					ry += 22
