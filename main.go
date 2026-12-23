@@ -46,12 +46,33 @@ type app struct {
 	captionOpen       bool
 	captionShowTrans  bool
 	captionSaveError  string
-	miniWins          *miniWinManager
-	miniWinOpen       bool
-	miniWinRect       ui.Rect
-	miniWinRegion     mygo.Rectangle
-	miniWinHits       []miniWinActionHit
-	miniWinHover      string
+	miniWins                   *miniWinManager
+	miniFavicons               *miniFaviconCache
+	miniWinOpen                bool
+	miniWinEditMode            bool
+	miniWinRect                ui.Rect
+	miniWinRegion              mygo.Rectangle
+	miniWinHits                []miniWinActionHit
+	miniWinHover               string
+	miniTileSlots              []ui.Rect
+	miniTileAnimPos            map[string]ui.Point
+	miniTileLastDraw           time.Time
+	miniTileAnimating          bool
+	miniIconAnim               map[string]float32
+	miniIconLastDraw           time.Time
+	miniIconAnimating          bool
+	miniTilePressActive        bool
+	miniTilePressIdx           int
+	miniTilePressAt            time.Time
+	miniTileStartX             float32
+	miniTileStartY             float32
+	miniTileCurX               float32
+	miniTileCurY               float32
+	miniTileGrabDX             float32
+	miniTileGrabDY             float32
+	miniTileDragging           bool
+	miniTileDirty              bool
+	miniTileSuppressClickUntil time.Time
 	taskbar           taskbarSlot
 	pendingTaskbar    taskbarSlot
 	systemLight       bool
@@ -164,6 +185,9 @@ func (a *app) setExpanded(mediaOpen bool, openSource string) {
 	a.dshOpen = openSource != ""
 	a.captionOpen = false
 	a.miniWinOpen = false
+	a.miniWinEditMode = false
+	a.miniTilePressActive = false
+	a.miniTileDragging = false
 	if !nowOpen {
 		a.stackOpen = false
 	}
@@ -199,6 +223,9 @@ func (a *app) setCaptionExpanded(open bool) {
 		a.openSource = ""
 		a.dshOpen = false
 		a.miniWinOpen = false
+		a.miniWinEditMode = false
+		a.miniTilePressActive = false
+		a.miniTileDragging = false
 		a.stackOpen = false
 		a.sessionsMenuOpen = ""
 	}
@@ -233,6 +260,11 @@ func (a *app) setMiniWinExpanded(open bool) {
 		a.sessionsMenuOpen = ""
 	}
 	a.miniWinOpen = open
+	if !open {
+		a.miniWinEditMode = false
+		a.miniTilePressActive = false
+		a.miniTileDragging = false
+	}
 	nowOpen := a.expanded || a.openSource != "" || a.captionOpen || a.miniWinOpen
 	if nowOpen && !wasOpen {
 		a.lastAction = time.Now()
@@ -268,7 +300,7 @@ func (a *app) startOutsideWatch() {
 					continue
 				}
 				a.win.Update(func() {
-					if ctx.Err() != nil || (!a.expanded && a.openSource == "" && !a.stackOpen && !a.captionOpen && !a.miniWinOpen) || a.seeking || a.drag != nil {
+					if ctx.Err() != nil || (!a.expanded && a.openSource == "" && !a.stackOpen && !a.captionOpen && !a.miniWinOpen) || a.seeking || a.drag != nil || a.miniTileDragging || a.miniTilePressActive {
 						return
 					}
 					rects := make([]mygo.Rectangle, 0, 4+len(a.agentRegions))
@@ -706,6 +738,7 @@ func main() {
 	a.captions = newCaptionManager(a)
 	defer a.captions.stop()
 	a.miniWins = newMiniWinManager(a)
+	a.miniFavicons = newMiniFaviconCache()
 	defer a.miniWins.closeAllImmediate()
 	logo, _, _ := image.Decode(bytes.NewReader(icon))
 	a.logo = ui.NewBitmap(logo)

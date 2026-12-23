@@ -187,7 +187,10 @@ type config struct {
 	MiniWinProxyInit                                                             bool
 	MiniWinDefaultUAMode                                                         string
 	MiniWinSearchEngine                                                          string
+	MiniWinSearchInit                                                            bool
+	MiniWinCustomEngines                                                         []miniSearchEngine
 	MiniWinQuickSites                                                            []miniWinSite
+	MiniWinSiteSizes                                                             map[string]miniWinSiteSize
 	Offset                                                                       map[string]int
 }
 
@@ -288,8 +291,10 @@ func defaultConfig() config {
 		MiniWinUseSystemProxy:    true,
 		MiniWinProxyInit:         true,
 		MiniWinDefaultUAMode:     miniUAModes[0],
-		MiniWinSearchEngine:      miniSearchEngines[0],
+		MiniWinSearchEngine:      miniSearchEngines[0], // Google
+		MiniWinSearchInit:        true,
 		MiniWinQuickSites:        defaultMiniWinSites(),
+		MiniWinSiteSizes:         map[string]miniWinSiteSize{},
 		Offset:                   map[string]int{},
 	}
 }
@@ -454,11 +459,37 @@ func normalizeConfig(cfg *config) {
 	if !containsStr(miniUAModes, cfg.MiniWinDefaultUAMode) {
 		cfg.MiniWinDefaultUAMode = miniUAModes[0]
 	}
-	if !containsStr(miniSearchEngines, cfg.MiniWinSearchEngine) {
+	if !cfg.MiniWinSearchInit {
+		cfg.MiniWinSearchEngine = miniSearchEngines[0] // Google default
+		cfg.MiniWinSearchInit = true
+	}
+	// Deduplicate and sanitize custom search engines.
+	if len(cfg.MiniWinCustomEngines) > 0 {
+		clean := make([]miniSearchEngine, 0, len(cfg.MiniWinCustomEngines))
+		seen := make(map[string]bool, len(cfg.MiniWinCustomEngines))
+		for _, e := range cfg.MiniWinCustomEngines {
+			n := strings.TrimSpace(e.Name)
+			t := strings.TrimSpace(e.URLTemplate)
+			if n == "" || t == "" {
+				continue
+			}
+			k := strings.ToLower(n)
+			if seen[k] || containsStr(miniSearchEngines, n) {
+				continue
+			}
+			seen[k] = true
+			clean = append(clean, miniSearchEngine{Name: n, URLTemplate: t})
+		}
+		cfg.MiniWinCustomEngines = clean
+	}
+	if !containsStr(allMiniSearchEngineNames(cfg.MiniWinCustomEngines), cfg.MiniWinSearchEngine) {
 		cfg.MiniWinSearchEngine = miniSearchEngines[0]
 	}
 	if len(cfg.MiniWinQuickSites) == 0 {
 		cfg.MiniWinQuickSites = defaultMiniWinSites()
+	}
+	if cfg.MiniWinSiteSizes == nil {
+		cfg.MiniWinSiteSizes = map[string]miniWinSiteSize{}
 	}
 }
 
@@ -476,6 +507,7 @@ func load() (config, error) {
 		cfg.CaptionPerfV3 = false
 		cfg.MiniWinInit = false
 		cfg.MiniWinProxyInit = false
+		cfg.MiniWinSearchInit = false
 		e = json.Unmarshal(b, &cfg)
 	}
 	normalizeConfig(&cfg)
@@ -589,6 +621,8 @@ type draft struct {
 	capTestResult   string
 	miniNewName     string
 	miniNewURL      string
+	miniNewEngName  string
+	miniNewEngURL   string
 	miniClearStatus string
 }
 
@@ -601,6 +635,8 @@ func (a *app) openSettings() {
 	on, err := startup()
 	d := &draft{cfg: a.cfg, auto: on, wasAuto: on, page: "home"}
 	d.cfg.MiniWinQuickSites = append([]miniWinSite(nil), a.cfg.MiniWinQuickSites...)
+	d.cfg.MiniWinCustomEngines = cloneMiniSearchEngines(a.cfg.MiniWinCustomEngines)
+	d.cfg.MiniWinSiteSizes = cloneMiniWinSiteSizes(a.cfg.MiniWinSiteSizes)
 	a.draft = d
 	a.visibility()
 	a.updateClickThrough()
@@ -650,6 +686,13 @@ func (a *app) save(d *draft) error {
 		}
 	}
 	normalizeConfig(&d.cfg)
+	if len(a.cfg.MiniWinSiteSizes) > 0 {
+		merged := cloneMiniWinSiteSizes(a.cfg.MiniWinSiteSizes)
+		for k, v := range d.cfg.MiniWinSiteSizes {
+			merged[k] = v
+		}
+		d.cfg.MiniWinSiteSizes = merged
+	}
 	if e := atomicSave(filepath.Join(root, "settings-mygo.json"), d.cfg); e != nil {
 		if d.auto != d.wasAuto {
 			return errors.Join(e, setStartup(d.wasAuto))
@@ -670,6 +713,9 @@ func (a *app) save(d *draft) error {
 	transTurnedOn := !a.cfg.CaptionTranslateEnabled && d.cfg.CaptionTranslateEnabled
 	a.cfg = d.cfg
 	a.loadErr = nil
+	if a.miniWins != nil {
+		a.miniWins.invalidateNewTabs()
+	}
 	if modeChanged {
 		a.stackOpen = false
 	}

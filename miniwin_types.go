@@ -7,23 +7,31 @@ import (
 )
 
 const (
-	miniMaxWindows      = 6
-	miniHeaderH         = 0  // True borderless card: webpage fills 100% of the rounded card
-	miniTopGutter       = 32 // Transparent top space above the card for the external floating handle
-	miniHandleHitW      = 76
-	miniHandleHitH      = 22
-	miniCornerRadius    = 20
-	miniShadowPad       = 16
-	miniMinContentW     = 260
-	miniMinContentH     = 190
-	miniCornerHitSize   = 26
-	miniCornerLongMs    = 260
-	miniDragThreshold   = 5.0
-	miniWorkAreaMargin  = 18
-	miniIslandAvoidTop  = 56
-	miniDesktopRefWidth = 1120.0
-	miniMobileRefWidth  = 410.0
-	miniMobileUserAgent = "Mozilla/5.0 (Linux; Android 15; Pixel 9 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Mobile Safari/537.36"
+	miniMaxWindows            = 6
+	miniHeaderH               = 0  // True borderless card: webpage fills 100% of the rounded card
+	miniTopGutter             = 32 // Transparent top space above the card for the external floating handle
+	miniHandleHitW            = 76
+	miniHandleHitH            = 22
+	miniCornerRadius          = 20
+	miniCompactRadius         = 15
+	miniShadowPad             = 16
+	miniMinContentW           = 260
+	miniMinContentH           = 190
+	miniCompactArea           = 21200.0
+	miniCompactMinW           = 110
+	miniCompactMaxW           = 200
+	miniCompactMinH           = 100
+	miniCompactMaxH           = 204
+	miniCompactSnapEnterRatio = 0.78
+	miniCompactSnapExitRatio  = 0.86
+	miniCornerHitSize         = 26
+	miniCornerLongMs          = 260
+	miniDragThreshold         = 5.0
+	miniWorkAreaMargin        = 18
+	miniIslandAvoidTop        = 56
+	miniDesktopRefWidth       = 1120.0
+	miniMobileRefWidth        = 410.0
+	miniMobileUserAgent       = "Mozilla/5.0 (Linux; Android 15; Pixel 9 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Mobile Safari/537.36"
 )
 
 type miniRatioPreset struct {
@@ -52,12 +60,82 @@ var miniRatioPresets = []miniRatioPreset{
 var (
 	miniSizeTiers     = []string{"小", "中", "大"}
 	miniUAModes       = []string{"自动", "桌面", "移动"}
-	miniSearchEngines = []string{"Bing", "Google", "百度"}
+	miniSearchEngines = []string{"Google", "Bing", "百度"}
 )
+
+type miniSearchEngine struct {
+	Name        string `json:"name"`
+	URLTemplate string `json:"urlTemplate"`
+}
+
+func builtinMiniSearchEngines() []miniSearchEngine {
+	return []miniSearchEngine{
+		{Name: "Google", URLTemplate: "https://www.google.com/search?q=%s"},
+		{Name: "Bing", URLTemplate: "https://www.bing.com/search?q=%s"},
+		{Name: "百度", URLTemplate: "https://www.baidu.com/s?wd=%s"},
+	}
+}
+
+// allMiniSearchEngines merges built-in engines (Google default first) with valid user custom engines.
+func allMiniSearchEngines(custom []miniSearchEngine) []miniSearchEngine {
+	out := builtinMiniSearchEngines()
+	seen := make(map[string]bool, len(out)+len(custom))
+	for _, e := range out {
+		seen[strings.ToLower(e.Name)] = true
+	}
+	for _, e := range custom {
+		name := strings.TrimSpace(e.Name)
+		tpl := strings.TrimSpace(e.URLTemplate)
+		if name == "" || tpl == "" {
+			continue
+		}
+		key := strings.ToLower(name)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, miniSearchEngine{Name: name, URLTemplate: tpl})
+	}
+	return out
+}
+
+func allMiniSearchEngineNames(custom []miniSearchEngine) []string {
+	all := allMiniSearchEngines(custom)
+	names := make([]string, len(all))
+	for i, e := range all {
+		names[i] = e.Name
+	}
+	return names
+}
+
+func cloneMiniSearchEngines(src []miniSearchEngine) []miniSearchEngine {
+	if len(src) == 0 {
+		return nil
+	}
+	return append([]miniSearchEngine(nil), src...)
+}
 
 type miniWinSite struct {
 	Name string `json:"name"`
 	URL  string `json:"url"`
+}
+
+// miniWinSiteSize remembers the last expanded aspect ratio and dimensions for a website host.
+type miniWinSiteSize struct {
+	RatioID string `json:"ratioId"`
+	W       int    `json:"w"`
+	H       int    `json:"h"`
+}
+
+func cloneMiniWinSiteSizes(src map[string]miniWinSiteSize) map[string]miniWinSiteSize {
+	if len(src) == 0 {
+		return map[string]miniWinSiteSize{}
+	}
+	dst := make(map[string]miniWinSiteSize, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
 }
 
 func defaultMiniWinSites() []miniWinSite {
@@ -187,6 +265,99 @@ func clampMiniCardToWorkArea(r, workArea miniRect) miniRect {
 		r.Y = max(minY, min(maxY, r.Y))
 	}
 	return r
+}
+
+// calcMiniCompactSize computes the tiny Android-style floating mini-window dimensions
+// for ratioID, keeping consistent visual area while strictly preserving the aspect ratio.
+func calcMiniCompactSize(ratioID string) (int, int) {
+	p := miniRatioPresetByID(ratioID)
+	r := p.ratio()
+	w := math.Sqrt(miniCompactArea * r)
+	minW := math.Max(miniCompactMinW, miniCompactMinH*r)
+	maxW := math.Min(miniCompactMaxW, miniCompactMaxH*r)
+	if maxW < minW {
+		maxW = minW
+	}
+	w = math.Max(minW, math.Min(maxW, w))
+	h := w / r
+	return int(math.Round(w)), int(math.Round(h))
+}
+
+// clampMiniCompactToWorkArea clamps a compact mini-window freely anywhere inside workArea
+// without locking to screen corners or reserving top handle gutter space.
+func clampMiniCompactToWorkArea(r, workArea miniRect) miniRect {
+	if workArea.W <= 0 || workArea.H <= 0 {
+		return r
+	}
+	const margin = 10
+	minX := workArea.X + margin
+	maxX := workArea.X + workArea.W - r.W - margin
+	minY := workArea.Y + margin
+	maxY := workArea.Y + workArea.H - r.H - margin
+	if maxX < minX {
+		r.X = workArea.X + (workArea.W-r.W)/2
+	} else {
+		r.X = max(minX, min(maxX, r.X))
+	}
+	if maxY < minY {
+		r.Y = workArea.Y + (workArea.H-r.H)/2
+	} else {
+		r.Y = max(minY, min(maxY, r.Y))
+	}
+	return r
+}
+
+// calcMiniCompactCardCentered shrinks cur around its center into compact mode.
+func calcMiniCompactCardCentered(cur miniRect, ratioID string, workArea miniRect) miniRect {
+	cw, ch := calcMiniCompactSize(ratioID)
+	cx := cur.X + cur.W/2
+	cy := cur.Y + cur.H/2
+	return clampMiniCompactToWorkArea(miniRect{
+		X: cx - cw/2,
+		Y: cy - ch/2,
+		W: cw,
+		H: ch,
+	}, workArea)
+}
+
+// calcMiniCompactCardAtAnchor places the compact mini-window anchored at the opposite corner
+// during corner-shrink auto-snap.
+func calcMiniCompactCardAtAnchor(c miniCorner, anchorX, anchorY float64, ratioID string, workArea miniRect) miniRect {
+	cw, ch := calcMiniCompactSize(ratioID)
+	ax := int(math.Round(anchorX))
+	ay := int(math.Round(anchorY))
+	var r miniRect
+	switch c {
+	case cornerTL:
+		r = miniRect{X: ax - cw, Y: ay - ch, W: cw, H: ch}
+	case cornerTR:
+		r = miniRect{X: ax, Y: ay - ch, W: cw, H: ch}
+	case cornerBL:
+		r = miniRect{X: ax - cw, Y: ay, W: cw, H: ch}
+	default: // cornerBR
+		r = miniRect{X: ax, Y: ay, W: cw, H: ch}
+	}
+	return clampMiniCompactToWorkArea(r, workArea)
+}
+
+// calcMiniExpandCardFromCompact restores the pre-compact card dimensions centered around
+// the compact window's current free position on screen.
+func calcMiniExpandCardFromCompact(compactCard, preCompactCard miniRect, ratioID string, workArea miniRect) miniRect {
+	p := miniRatioPresetByID(ratioID)
+	wantW := float64(preCompactCard.W)
+	if wantW < miniMinContentW {
+		wantW = float64(p.Widths[1])
+	}
+	cw, ch := clampContentSize(wantW, p.ratio(), workArea)
+	newW, newH := cw, ch+miniHeaderH
+	cx := compactCard.X + compactCard.W/2
+	cy := compactCard.Y + compactCard.H/2
+	return clampMiniCardToWorkArea(miniRect{
+		X: cx - newW/2,
+		Y: cy - newH/2,
+		W: newW,
+		H: newH,
+	}, workArea)
 }
 
 // calcMiniWinRatioSwitchBounds switches the card to newRatioID while preserving approximate visual area
@@ -352,6 +523,102 @@ func solveCornerResize(c miniCorner, anchorX, anchorY, cursorX, cursorY float64,
 	}
 }
 
+// solveCornerResizeWithCompact extends fixed-aspect corner resizing with tactile rubber-band
+// resistance below the normal minimum size and magnetic auto-snap into compact mode with hysteresis.
+func solveCornerResizeWithCompact(c miniCorner, anchorX, anchorY, cursorX, cursorY float64, ratioID string, workArea miniRect, currentlySnapped bool) (miniRect, bool, bool) {
+	contentRatio := miniRatioPresetByID(ratioID).ratio()
+	if contentRatio <= 0.1 {
+		contentRatio = 1.6
+	}
+	var rawW, rawH float64
+	switch c {
+	case cornerTL:
+		rawW = anchorX - cursorX
+		rawH = anchorY - cursorY - miniHeaderH
+	case cornerTR:
+		rawW = cursorX - anchorX
+		rawH = anchorY - cursorY - miniHeaderH
+	case cornerBL:
+		rawW = anchorX - cursorX
+		rawH = cursorY - anchorY - miniHeaderH
+	case cornerBR:
+		rawW = cursorX - anchorX
+		rawH = cursorY - anchorY - miniHeaderH
+	default:
+		return miniRect{}, false, false
+	}
+	if rawW < 1 {
+		rawW = 1
+	}
+	if rawH < 1 {
+		rawH = 1
+	}
+	denom := contentRatio*contentRatio + 1.0
+	projH := (rawW*contentRatio + rawH) / denom
+	projW := projH * contentRatio
+
+	minW := math.Max(miniMinContentW, miniMinContentH*contentRatio)
+	enterSnapW := minW * miniCompactSnapEnterRatio
+	exitSnapW := minW * miniCompactSnapExitRatio
+
+	snapCompact := false
+	if currentlySnapped {
+		snapCompact = projW < exitSnapW
+	} else {
+		snapCompact = projW <= enterSnapW
+	}
+	if snapCompact {
+		return calcMiniCompactCardAtAnchor(c, anchorX, anchorY, ratioID, workArea), false, true
+	}
+
+	if projW < minW {
+		// Gentle rubber-band resistance between normal minW and compact snap threshold.
+		cw := minW - (minW-projW)*0.38
+		compactW, _ := calcMiniCompactSize(ratioID)
+		if cw < float64(compactW)+16 {
+			cw = float64(compactW) + 16
+		}
+		ch := cw / contentRatio
+		cardW := int(math.Round(cw))
+		cardH := int(math.Round(ch)) + miniHeaderH
+		ax := int(math.Round(anchorX))
+		ay := int(math.Round(anchorY))
+		var r miniRect
+		switch c {
+		case cornerTL:
+			r = miniRect{X: ax - cardW, Y: ay - cardH, W: cardW, H: cardH}
+		case cornerTR:
+			r = miniRect{X: ax, Y: ay - cardH, W: cardW, H: cardH}
+		case cornerBL:
+			r = miniRect{X: ax - cardW, Y: ay, W: cardW, H: cardH}
+		default:
+			r = miniRect{X: ax, Y: ay, W: cardW, H: cardH}
+		}
+		return r, true, false
+	}
+
+	return solveCornerResize(c, anchorX, anchorY, cursorX, cursorY, contentRatio, workArea), false, false
+}
+
+// calcMiniCompactZoom computes a miniature live-preview zoom factor for compact mode.
+func calcMiniCompactZoom(contentW int, mobile bool) float64 {
+	if contentW <= 0 {
+		return 0.25
+	}
+	ref := miniDesktopRefWidth
+	if mobile {
+		ref = miniMobileRefWidth
+	}
+	z := float64(contentW) / ref
+	if z < 0.25 {
+		z = 0.25
+	}
+	if z > 1.0 {
+		z = 1.0
+	}
+	return math.Round(z*100) / 100
+}
+
 // calcMiniAdaptiveZoom computes an automatic page zoom factor so desktop and mobile sites
 // fit comfortably inside compact mini-window widths without overflowing horizontally.
 func calcMiniAdaptiveZoom(contentW int, mobile bool) float64 {
@@ -394,50 +661,95 @@ func closestMiniSizeTier(ratioID string, contentW int) string {
 	return miniSizeTiers[best]
 }
 
-// normalizeMiniURL turns a user-entered URL, bare domain, localhost address, or search query
-// into a valid http(s) URL.
-func normalizeMiniURL(raw, searchEngine string) string {
+// looksLikeMiniURL reports whether raw user input should be navigated directly as a URL/domain
+// rather than dispatched as a search engine query.
+func looksLikeMiniURL(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.ContainsAny(s, " \t\r\n") {
+		return false
+	}
+	low := strings.ToLower(s)
+	if strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") {
+		return true
+	}
+	if strings.HasPrefix(low, "localhost") || strings.HasPrefix(low, "127.0.0.1") || strings.HasPrefix(low, "[::1]") {
+		return true
+	}
+	hostPart := s
+	if idx := strings.IndexAny(hostPart, "/?#"); idx >= 0 {
+		hostPart = hostPart[:idx]
+	}
+	return strings.Contains(hostPart, ".") && !strings.HasPrefix(hostPart, ".") && !strings.HasSuffix(hostPart, ".")
+}
+
+func buildMiniSearchURL(query, engineName string, custom []miniSearchEngine) string {
+	q := url.QueryEscape(strings.TrimSpace(query))
+	all := allMiniSearchEngines(custom)
+	selected := all[0] // Google by default
+	for _, e := range all {
+		if strings.EqualFold(e.Name, strings.TrimSpace(engineName)) {
+			selected = e
+			break
+		}
+	}
+	tpl := strings.TrimSpace(selected.URLTemplate)
+	if !strings.HasPrefix(strings.ToLower(tpl), "http://") && !strings.HasPrefix(strings.ToLower(tpl), "https://") {
+		tpl = "https://" + tpl
+	}
+	switch {
+	case strings.Contains(tpl, "%s"):
+		return strings.ReplaceAll(tpl, "%s", q)
+	case strings.Contains(tpl, "{q}"):
+		return strings.ReplaceAll(tpl, "{q}", q)
+	default:
+		return tpl + q
+	}
+}
+
+// normalizeMiniURLWithEngines turns a user-entered URL, bare domain, localhost address, or search query
+// into a valid http(s) URL using built-in or user-defined custom search engines.
+func normalizeMiniURLWithEngines(raw, searchEngine string, custom []miniSearchEngine) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return searchEngineHome(searchEngine)
+		return searchEngineHomeWithEngines(searchEngine, custom)
 	}
 	low := strings.ToLower(s)
 	if strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") {
 		return s
 	}
-	// If it has no spaces and looks like localhost, an IP, or a domain name, prepend scheme.
-	if !strings.ContainsAny(s, " \t\r\n") {
+	if looksLikeMiniURL(s) {
 		if strings.HasPrefix(low, "localhost") || strings.HasPrefix(low, "127.0.0.1") || strings.HasPrefix(low, "[::1]") {
 			return "http://" + s
 		}
-		hostPart := s
-		if idx := strings.IndexAny(hostPart, "/?#"); idx >= 0 {
-			hostPart = hostPart[:idx]
-		}
-		if strings.Contains(hostPart, ".") && !strings.HasPrefix(hostPart, ".") && !strings.HasSuffix(hostPart, ".") {
-			return "https://" + s
+		return "https://" + s
+	}
+	return buildMiniSearchURL(s, searchEngine, custom)
+}
+
+// normalizeMiniURL turns a user-entered URL, bare domain, localhost address, or search query
+// into a valid http(s) URL using the built-in search engines.
+func normalizeMiniURL(raw, searchEngine string) string {
+	return normalizeMiniURLWithEngines(raw, searchEngine, nil)
+}
+
+func searchEngineHomeWithEngines(engine string, custom []miniSearchEngine) string {
+	all := allMiniSearchEngines(custom)
+	for _, e := range all {
+		if strings.EqualFold(e.Name, strings.TrimSpace(engine)) {
+			tpl := strings.TrimSpace(e.URLTemplate)
+			if !strings.HasPrefix(strings.ToLower(tpl), "http://") && !strings.HasPrefix(strings.ToLower(tpl), "https://") {
+				tpl = "https://" + tpl
+			}
+			if u, err := url.Parse(strings.ReplaceAll(tpl, "%s", "")); err == nil && u.Scheme != "" && u.Host != "" {
+				return u.Scheme + "://" + u.Host
+			}
 		}
 	}
-	q := url.QueryEscape(s)
-	switch searchEngine {
-	case miniSearchEngines[1]: // Google
-		return "https://www.google.com/search?q=" + q
-	case miniSearchEngines[2]: // 百度
-		return "https://www.baidu.com/s?wd=" + q
-	default: // Bing
-		return "https://www.bing.com/search?q=" + q
-	}
+	return "https://www.google.com"
 }
 
 func searchEngineHome(engine string) string {
-	switch engine {
-	case miniSearchEngines[1]:
-		return "https://www.google.com"
-	case miniSearchEngines[2]:
-		return "https://www.baidu.com"
-	default:
-		return "https://www.bing.com"
-	}
+	return searchEngineHomeWithEngines(engine, nil)
 }
 
 func shortMiniDomain(rawURL string) string {
@@ -447,6 +759,72 @@ func shortMiniDomain(rawURL string) string {
 	}
 	host := strings.TrimPrefix(strings.ToLower(u.Hostname()), "www.")
 	return host
+}
+
+// miniSiteSizeKey normalizes a URL into a stable per-site key for remembering window dimensions.
+func miniSiteSizeKey(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Hostname() == "" {
+		return ""
+	}
+	return strings.TrimPrefix(strings.ToLower(strings.TrimSpace(u.Hostname())), "www.")
+}
+
+// resolveMiniWinOpenSize determines the initial aspect ratio and card size for a URL,
+// restoring the site's last remembered dimensions when available and clamped to workArea.
+func resolveMiniWinOpenSize(targetURL, ratioOverride, defaultRatio, defaultSizeTier string, remembered map[string]miniWinSiteSize, workArea miniRect) (string, int, int) {
+	key := miniSiteSizeKey(targetURL)
+	saved, hasSaved := remembered[key]
+	if hasSaved && saved.W >= miniMinContentW && saved.H >= miniMinContentH {
+		savedRatio := miniRatioPresetByID(saved.RatioID)
+		if ratioOverride == "" || miniRatioPresetByID(ratioOverride).ID == savedRatio.ID {
+			cw, ch := clampContentSize(float64(saved.W), savedRatio.ratio(), workArea)
+			return savedRatio.ID, cw, ch + miniHeaderH
+		}
+	}
+	ratioID := miniRatioPresetByID(defaultRatio).ID
+	if ratioOverride != "" {
+		ratioID = miniRatioPresetByID(ratioOverride).ID
+	}
+	w, h := calcMiniWinCardSize(ratioID, defaultSizeTier, workArea)
+	return ratioID, w, h
+}
+
+// moveMiniWinSite moves the quick-site tile at index from to index to while preserving relative order.
+func moveMiniWinSite(sites []miniWinSite, from, to int) []miniWinSite {
+	n := len(sites)
+	if from < 0 || from >= n || to < 0 || to >= n || from == to {
+		return sites
+	}
+	item := sites[from]
+	if from < to {
+		copy(sites[from:to], sites[from+1:to+1])
+	} else {
+		copy(sites[to+1:from+1], sites[to:from])
+	}
+	sites[to] = item
+	return sites
+}
+
+// miniWinTabShowsText reports whether a browser-style bottom tab is wide enough to render
+// title text alongside its icon; narrower tabs gracefully collapse to centered icon-only mode.
+func miniWinTabShowsText(tabW float32) bool {
+	return tabW >= 92
+}
+
+// miniSiteMonogram returns a crisp single-glyph uppercase fallback icon label for a site.
+func miniSiteMonogram(name, rawURL string) string {
+	s := strings.TrimSpace(name)
+	if s == "" {
+		s = shortMiniDomain(rawURL)
+	}
+	for _, r := range s {
+		if r == ' ' || r == '\t' || r == '.' {
+			continue
+		}
+		return strings.ToUpper(string(r))
+	}
+	return "W"
 }
 
 // isOAuthOrPopupURL heuristically detects login/OAuth flows that legitimately expect
@@ -543,9 +921,11 @@ type springParams struct {
 }
 
 var (
-	springMove  = springParams{Stiffness: 270, Damping: 27, Mass: 1}
-	springMorph = springParams{Stiffness: 300, Damping: 30, Mass: 1}
-	springSnap  = springParams{Stiffness: 340, Damping: 32, Mass: 1}
+	springMove          = springParams{Stiffness: 270, Damping: 27, Mass: 1}
+	springMorph         = springParams{Stiffness: 300, Damping: 30, Mass: 1}
+	springSnap          = springParams{Stiffness: 340, Damping: 32, Mass: 1}
+	springCompactEnter  = springParams{Stiffness: 315, Damping: 29, Mass: 1}
+	springCompactExpand = springParams{Stiffness: 285, Damping: 26, Mass: 1}
 )
 
 type spring1D struct {

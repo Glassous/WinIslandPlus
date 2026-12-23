@@ -152,6 +152,9 @@ func (a *app) input(box ui.Element) {
 	if a.dragIsland(pressed, inside || onAgent || onCaption || onMiniWin || (over && a.fpsRect.W > 0 && a.fpsRect.Contains(px, py))) {
 		return
 	}
+	if a.handleMiniWinTilePointer(px, py, over, pressed, hitMiniWin) {
+		return
+	}
 	if clicked && hitAction != nil {
 		a.handleAgentAction(*hitAction)
 		return
@@ -169,6 +172,9 @@ func (a *app) input(box ui.Element) {
 		return
 	}
 	if clicked && onMiniWin {
+		if time.Now().Before(a.miniTileSuppressClickUntil) {
+			return
+		}
 		a.setMiniWinExpanded(!a.miniWinOpen)
 		return
 	}
@@ -316,7 +322,7 @@ func (a *app) island(c *ui.Context) {
 
 	// Prompt idle auto-collapse even when paused or when no media events arrive.
 	hasPending := a.bridge != nil && a.openSource != "" && a.bridge.pendingFor(a.openSource) != nil
-	if a.cfg.IdleCollapse && (a.expanded || a.openSource != "" || a.captionOpen || a.miniWinOpen) && !a.lastAction.IsZero() && !a.seeking && a.drag == nil && !hasPending {
+	if a.cfg.IdleCollapse && (a.expanded || a.openSource != "" || a.captionOpen || a.miniWinOpen) && !a.lastAction.IsZero() && !a.seeking && a.drag == nil && !a.miniTileDragging && !a.miniTilePressActive && !hasPending {
 		if time.Since(a.lastAction).Seconds() > a.cfg.IdleSeconds {
 			a.setExpanded(false, "")
 		} else {
@@ -456,7 +462,7 @@ func (a *app) island(c *ui.Context) {
 			anyAgentPulse = true
 		}
 	}
-	if showMiniWin && a.miniWins != nil && a.miniWins.anyAudible() {
+	if showMiniWin && ((a.miniWins != nil && a.miniWins.anyAudible()) || a.miniIconAnimating || (a.miniWinOpen && (a.miniTilePressActive || a.miniTileDragging || a.miniTileAnimating))) {
 		anyAgentPulse = true
 	}
 	animGlow := a.expanded && glowActive && (playing || (playAnim > 0.01 && playAnim < 0.99))

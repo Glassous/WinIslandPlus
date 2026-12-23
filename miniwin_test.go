@@ -129,7 +129,9 @@ func TestNormalizeMiniURLAndOAuthDetection(t *testing.T) {
 		{"golang spring physics", "Bing", "https://www.bing.com/search?q=golang+spring+physics"},
 		{"golang", "Google", "https://www.google.com/search?q=golang"},
 		{"测试", "百度", "https://www.baidu.com/s?wd=%E6%B5%8B%E8%AF%95"},
+		{"", "Google", "https://www.google.com"},
 		{"", "Bing", "https://www.bing.com"},
+		{"", "", "https://www.google.com"},
 	}
 	for _, tc := range cases {
 		got := normalizeMiniURL(tc.in, tc.engine)
@@ -214,5 +216,212 @@ func TestBuildMiniProxyBrowserArgs(t *testing.T) {
 	}
 	if empty := buildMiniProxyBrowserArgs(miniSystemProxy{}); empty != "" {
 		t.Fatalf("expected empty args when no proxy active, got %q", empty)
+	}
+}
+
+func TestMiniCompactGeometryAndFreeExpand(t *testing.T) {
+	wa := miniRect{X: 0, Y: 0, W: 1920, H: 1040}
+	for _, rp := range miniRatioPresets {
+		cw, ch := calcMiniCompactSize(rp.ID)
+		if cw < miniCompactMinW || cw > miniCompactMaxW || ch < miniCompactMinH || ch > miniCompactMaxH {
+			t.Fatalf("compact size out of bounds for %s: %dx%d", rp.ID, cw, ch)
+		}
+		gotRatio := float64(cw) / float64(ch)
+		if math.Abs(gotRatio-rp.ratio()) > 0.03 {
+			t.Fatalf("compact ratio drifted for %s: got %.4f want %.4f (%dx%d)", rp.ID, gotRatio, rp.ratio(), cw, ch)
+		}
+	}
+
+	// Entering compact centered preserves center, then freely dragging compact window to a new
+	// arbitrary position and expanding restores preCompact size centered at the new free position.
+	orig := miniRect{X: 300, Y: 220, W: 560, H: 350}
+	compact := calcMiniCompactCardCentered(orig, "16:10", wa)
+	origCX, origCY := orig.X+orig.W/2, orig.Y+orig.H/2
+	compCX, compCY := compact.X+compact.W/2, compact.Y+compact.H/2
+	if math.Abs(float64(origCX-compCX)) > 1 || math.Abs(float64(origCY-compCY)) > 1 {
+		t.Fatalf("compact card center shifted: (%d,%d) -> (%d,%d)", origCX, origCY, compCX, compCY)
+	}
+
+	// User freely drags compact window to middle-right (not a corner).
+	movedCompact := clampMiniCompactToWorkArea(miniRect{X: 1120, Y: 480, W: compact.W, H: compact.H}, wa)
+	if movedCompact.X != 1120 || movedCompact.Y != 480 {
+		t.Fatalf("free position was unexpectedly altered: %+v", movedCompact)
+	}
+	expanded := calcMiniExpandCardFromCompact(movedCompact, orig, "16:10", wa)
+	if expanded.W != orig.W || expanded.H != orig.H {
+		t.Fatalf("expanded dimensions = %dx%d, want %dx%d", expanded.W, expanded.H, orig.W, orig.H)
+	}
+	expCX, expCY := expanded.X+expanded.W/2, expanded.Y+expanded.H/2
+	mvCX, mvCY := movedCompact.X+movedCompact.W/2, movedCompact.Y+movedCompact.H/2
+	if math.Abs(float64(expCX-mvCX)) > 1 || math.Abs(float64(expCY-mvCY)) > 1 {
+		t.Fatalf("expanded card did not stay centered at moved free position: (%d,%d) vs (%d,%d)", expCX, expCY, mvCX, mvCY)
+	}
+}
+
+func TestCornerResizeAutoSnapToCompactWithHysteresis(t *testing.T) {
+	wa := miniRect{X: 0, Y: 0, W: 1920, H: 1040}
+	start := miniRect{X: 400, Y: 240, W: 560, H: 350}
+	ax, ay := cornerAnchor(start, cornerBR) // (400, 240)
+	ratio := miniRatioPresetByID("16:10").ratio()
+	minW := math.Max(miniMinContentW, miniMinContentH*ratio)
+
+	// 1. Normal resize above minW.
+	rNorm, rb, snap := solveCornerResizeWithCompact(cornerBR, ax, ay, ax+420, ay+420/ratio, "16:10", wa, false)
+	if rb || snap {
+		t.Fatalf("expected normal resize, got rb=%v snap=%v rect=%+v", rb, snap, rNorm)
+	}
+
+	// 2. Rubber-band resistance between snap enter threshold and minW.
+	midW := minW * 0.88
+	rRB, rb, snap := solveCornerResizeWithCompact(cornerBR, ax, ay, ax+midW, ay+midW/ratio, "16:10", wa, false)
+	if !rb || snap {
+		t.Fatalf("expected rubber-band zone, got rb=%v snap=%v rect=%+v", rb, snap, rRB)
+	}
+	if rRB.W >= int(math.Round(minW)) {
+		t.Fatalf("expected rubber-band width slightly below minW (%.0f), got %d", minW, rRB.W)
+	}
+
+	// 3. Pulling past enter threshold triggers magnetic auto-snap to compact size at opposite anchor.
+	snapW := minW * 0.72
+	rSnap, rb, snap := solveCornerResizeWithCompact(cornerBR, ax, ay, ax+snapW, ay+snapW/ratio, "16:10", wa, false)
+	if !snap || rb {
+		t.Fatalf("expected compact auto-snap, got rb=%v snap=%v rect=%+v", rb, snap, rSnap)
+	}
+	expCW, expCH := calcMiniCompactSize("16:10")
+	if rSnap.W != expCW || rSnap.H != expCH {
+		t.Fatalf("snapped size = %dx%d, want compact %dx%d", rSnap.W, rSnap.H, expCW, expCH)
+	}
+	if rSnap.X != int(ax) || rSnap.Y != int(ay) {
+		t.Fatalf("snapped compact card did not anchor at opposite corner (%.0f,%.0f): %+v", ax, ay, rSnap)
+	}
+
+	// 4. Hysteresis: slightly pulling back to 0.82*minW stays snapped (no jitter).
+	hystW := minW * 0.82
+	_, _, stillSnap := solveCornerResizeWithCompact(cornerBR, ax, ay, ax+hystW, ay+hystW/ratio, "16:10", wa, true)
+	if !stillSnap {
+		t.Fatal("expected hysteresis to keep compact snap active at 0.82*minW")
+	}
+
+	// 5. Pulling back out past exit threshold (0.90*minW) cleanly unsnaps.
+	exitW := minW * 0.90
+	_, rbExit, snapExit := solveCornerResizeWithCompact(cornerBR, ax, ay, ax+exitW, ay+exitW/ratio, "16:10", wa, true)
+	if snapExit || !rbExit {
+		t.Fatalf("expected unsnap into rubber-band at 0.90*minW, got rb=%v snap=%v", rbExit, snapExit)
+	}
+}
+
+func TestMiniCompactZoom(t *testing.T) {
+	if z := calcMiniCompactZoom(184, false); z != 0.25 {
+		t.Fatalf("desktop compact zoom = %.2f, want 0.25", z)
+	}
+	if z := calcMiniCompactZoom(112, true); math.Abs(z-0.27) > 0.01 {
+		t.Fatalf("mobile compact zoom = %.2f, want ~0.27", z)
+	}
+}
+
+func TestMiniTileReorderAndTabAdaptiveText(t *testing.T) {
+	sites := []miniWinSite{
+		{Name: "Bing", URL: "https://www.bing.com"},
+		{Name: "B站", URL: "https://www.bilibili.com"},
+		{Name: "GitHub", URL: "https://github.com"},
+		{Name: "知乎", URL: "https://www.zhihu.com"},
+	}
+	sites = moveMiniWinSite(sites, 0, 2)
+	if sites[0].Name != "B站" || sites[1].Name != "GitHub" || sites[2].Name != "Bing" || sites[3].Name != "知乎" {
+		t.Fatalf("forward tile reorder wrong: %+v", sites)
+	}
+	sites = moveMiniWinSite(sites, 3, 1)
+	if sites[0].Name != "B站" || sites[1].Name != "知乎" || sites[2].Name != "GitHub" || sites[3].Name != "Bing" {
+		t.Fatalf("backward tile reorder wrong: %+v", sites)
+	}
+
+	// Bottom browser tab strip width = 334px, gap = 4px:
+	// 1 tab -> 334px (text shown), 2 tabs -> 165px (text shown), 3 tabs -> 108px (text shown),
+	// 4 tabs -> 80.5px (icon-only), 6 tabs -> 52.3px (icon-only).
+	for cnt, wantText := range map[int]bool{1: true, 2: true, 3: true, 4: false, 5: false, 6: false} {
+		tabW := (float32(334) - float32(cnt-1)*4) / float32(cnt)
+		if got := miniWinTabShowsText(tabW); got != wantText {
+			t.Fatalf("cnt=%d (tabW=%.1f) miniWinTabShowsText = %v, want %v", cnt, tabW, got, wantText)
+		}
+	}
+
+	if m := miniSiteMonogram("GitHub", "https://github.com"); m != "G" {
+		t.Fatalf("monogram = %q, want G", m)
+	}
+	if m := miniSiteMonogram("", "https://www.bilibili.com"); m != "B" {
+		t.Fatalf("domain fallback monogram = %q, want B", m)
+	}
+}
+
+func TestMiniSiteRememberedOpenSize(t *testing.T) {
+	wa := miniRect{X: 0, Y: 0, W: 1920, H: 1040}
+	if k := miniSiteSizeKey("https://www.bilibili.com/video/BV1xx"); k != "bilibili.com" {
+		t.Fatalf("miniSiteSizeKey = %q, want bilibili.com", k)
+	}
+	if k := miniSiteSizeKey("https://github.com/login"); k != "github.com" {
+		t.Fatalf("miniSiteSizeKey = %q, want github.com", k)
+	}
+
+	remembered := map[string]miniWinSiteSize{
+		"bilibili.com": {RatioID: "16:9", W: 720, H: 405},
+		"zhihu.com":    {RatioID: "9:16", W: 360, H: 640},
+	}
+
+	// Opening bilibili.com without ratio override restores exact remembered ratio & dimensions.
+	rID, w, h := resolveMiniWinOpenSize("https://www.bilibili.com/video/BV999", "", "16:10", "中", remembered, wa)
+	if rID != "16:9" || w != 720 || h != 405 {
+		t.Fatalf("bilibili remembered open = (%s, %dx%d), want (16:9, 720x405)", rID, w, h)
+	}
+
+	// Opening zhihu.com restores portrait 9:16 size.
+	rID, w, h = resolveMiniWinOpenSize("https://www.zhihu.com/question/1", "", "16:10", "中", remembered, wa)
+	if rID != "9:16" || w != 360 || h != 640 {
+		t.Fatalf("zhihu remembered open = (%s, %dx%d), want (9:16, 360x640)", rID, w, h)
+	}
+
+	// Explicit ratio override with a different ratio honors the override instead of stale ratio.
+	rID, w, h = resolveMiniWinOpenSize("https://www.bilibili.com", "4:3", "16:10", "中", remembered, wa)
+	if rID != "4:3" || w != 540 {
+		t.Fatalf("override open = (%s, %dx%d), want (4:3, 540x...)", rID, w, h)
+	}
+
+	// Unseen host falls back to defaults.
+	rID, w, h = resolveMiniWinOpenSize("https://example.com", "", "16:10", "中", remembered, wa)
+	if rID != "16:10" || w != 560 || h != 350 {
+		t.Fatalf("default open = (%s, %dx%d), want (16:10, 560x350)", rID, w, h)
+	}
+}
+
+func TestMiniCustomSearchEnginesAndURLDetection(t *testing.T) {
+	if miniSearchEngines[0] != "Google" {
+		t.Fatalf("default search engine = %q, want Google", miniSearchEngines[0])
+	}
+	custom := []miniSearchEngine{
+		{Name: "DuckDuckGo", URLTemplate: "https://duckduckgo.com/?q=%s"},
+		{Name: "Kagi", URLTemplate: "https://kagi.com/search?q={q}"},
+		{Name: "Perplexity", URLTemplate: "https://www.perplexity.ai/search?q="},
+	}
+	names := allMiniSearchEngineNames(custom)
+	if len(names) != 6 || names[0] != "Google" || names[3] != "DuckDuckGo" || names[4] != "Kagi" || names[5] != "Perplexity" {
+		t.Fatalf("allMiniSearchEngineNames = %v", names)
+	}
+
+	if got := normalizeMiniURLWithEngines("rust async", "DuckDuckGo", custom); got != "https://duckduckgo.com/?q=rust+async" {
+		t.Fatalf("DuckDuckGo query = %q", got)
+	}
+	if got := normalizeMiniURLWithEngines("win11", "Kagi", custom); got != "https://kagi.com/search?q=win11" {
+		t.Fatalf("Kagi query = %q", got)
+	}
+	if got := normalizeMiniURLWithEngines("ai", "Perplexity", custom); got != "https://www.perplexity.ai/search?q=ai" {
+		t.Fatalf("Perplexity query = %q", got)
+	}
+	if got := normalizeMiniURLWithEngines("hello", "", custom); got != "https://www.google.com/search?q=hello" {
+		t.Fatalf("empty engine should fall back to Google, got %q", got)
+	}
+	if !looksLikeMiniURL("github.com/egoist/mygo") || !looksLikeMiniURL("localhost:8080") {
+		t.Fatal("expected domain/localhost to be detected as URL")
+	}
+	if looksLikeMiniURL("golang tutorial") || looksLikeMiniURL("你好") {
+		t.Fatal("did not expect plain search query to be detected as URL")
 	}
 }

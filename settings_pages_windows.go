@@ -1411,22 +1411,71 @@ func (a *app) renderMiniWinPage(c *ui.Context, d *draft, th settingsTheme) {
 			ui.Select(c, &d.cfg.MiniWinDefaultUAMode, miniUAModes).Width(130)
 		})
 		stToggle(c, th, "新建小窗默认置顶在最上层", &d.cfg.MiniWinDefaultTopmost)
+		engineNames := allMiniSearchEngineNames(d.cfg.MiniWinCustomEngines)
+		if !containsStr(engineNames, d.cfg.MiniWinSearchEngine) {
+			d.cfg.MiniWinSearchEngine = engineNames[0]
+		}
 		stRow(c, th, "地址栏默认搜索引擎", func() {
-			ui.Select(c, &d.cfg.MiniWinSearchEngine, miniSearchEngines).Width(130)
+			ui.Select(c, &d.cfg.MiniWinSearchEngine, engineNames).Width(140)
 		})
-		ui.Text(c, "「自动」视图模式在横屏（16:10 / 16:9 / 4:3）使用桌面版，切换为竖屏（9:16）时自动切换移动端视图。长按小窗四个角 0.26 秒可锁定比例缩放。").
+		ui.Text(c, "新开空白小窗将直接进入原生新标签页，可随时临时切换搜索引擎而不影响全局默认。长按小窗四个角 0.26 秒可锁定比例缩放。").
 			FontSize(11).TextColor(th.textSecondary)
 	})
 
-	stSection(c, th, "岛内快捷站点（最多展示前 4 个）")
+	stSection(c, th, "自定义搜索引擎")
+	stCard(c, th, func() {
+		removeEng := -1
+		for i := range d.cfg.MiniWinCustomEngines {
+			idx := i
+			ui.Row(c.Key(fmt.Sprintf("custom_eng_%d", idx))).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+				ui.TextInput(c, &d.cfg.MiniWinCustomEngines[idx].Name).Width(96).Placeholder("名称")
+				ui.TextInput(c, &d.cfg.MiniWinCustomEngines[idx].URLTemplate).Grow(1).Placeholder("含 %s 的搜索链接")
+				if ui.Button(c, "删除").Clicked() {
+					removeEng = idx
+				}
+			})
+		}
+		if removeEng >= 0 && removeEng < len(d.cfg.MiniWinCustomEngines) {
+			removedName := d.cfg.MiniWinCustomEngines[removeEng].Name
+			d.cfg.MiniWinCustomEngines = append(d.cfg.MiniWinCustomEngines[:removeEng], d.cfg.MiniWinCustomEngines[removeEng+1:]...)
+			if strings.EqualFold(d.cfg.MiniWinSearchEngine, removedName) {
+				d.cfg.MiniWinSearchEngine = miniSearchEngines[0]
+			}
+			a.notifyDraftChanged()
+		}
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+			ui.TextInput(c, &d.miniNewEngName).Width(96).Placeholder("如 DuckDuckGo")
+			ui.TextInput(c, &d.miniNewEngURL).Grow(1).Placeholder("https://duckduckgo.com/?q=%s")
+			canAdd := strings.TrimSpace(d.miniNewEngName) != "" && strings.TrimSpace(d.miniNewEngURL) != ""
+			if ui.Button(c, "添加").Disabled(!canAdd).Clicked() {
+				name := strings.TrimSpace(d.miniNewEngName)
+				tpl := strings.TrimSpace(d.miniNewEngURL)
+				if !strings.HasPrefix(strings.ToLower(tpl), "http://") && !strings.HasPrefix(strings.ToLower(tpl), "https://") {
+					tpl = "https://" + tpl
+				}
+				d.cfg.MiniWinCustomEngines = append(d.cfg.MiniWinCustomEngines, miniSearchEngine{
+					Name:        name,
+					URLTemplate: tpl,
+				})
+				d.miniNewEngName = ""
+				d.miniNewEngURL = ""
+				a.notifyDraftChanged()
+			}
+		})
+		ui.Text(c, "搜索模板中使用 %s（或 {q}）代表关键词，保存后即可在上方默认选项及新标签页临时切换中使用。").
+			FontSize(11).TextColor(th.textSecondary)
+	})
+
+	stSection(c, th, "快捷卡片（岛内与新标签页共享，最多 8 个）")
 	stCard(c, th, func() {
 		removeIdx := -1
-		for i, site := range d.cfg.MiniWinQuickSites {
-			ui.Row(c).FillWidth().Height(28).AlignItems(ui.Center).Gap(8).Children(func() {
-				ui.Text(c, site.Name).FontSize(12.5).Bold().TextColor(th.textPrimary).Width(72)
-				ui.Text(c, sanitizeSummary(site.URL, 34)).FontSize(11.5).TextColor(th.textSecondary).Grow(1)
+		for i := range d.cfg.MiniWinQuickSites {
+			idx := i
+			ui.Row(c.Key(fmt.Sprintf("quick_site_%d", idx))).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+				ui.TextInput(c, &d.cfg.MiniWinQuickSites[idx].Name).Width(92).Placeholder("外显名称")
+				ui.TextInput(c, &d.cfg.MiniWinQuickSites[idx].URL).Grow(1).Placeholder("目标网址")
 				if ui.Button(c, "删除").Disabled(len(d.cfg.MiniWinQuickSites) <= 1).Clicked() {
-					removeIdx = i
+					removeIdx = idx
 				}
 			})
 		}
@@ -1434,12 +1483,11 @@ func (a *app) renderMiniWinPage(c *ui.Context, d *draft, th settingsTheme) {
 			d.cfg.MiniWinQuickSites = append(d.cfg.MiniWinQuickSites[:removeIdx], d.cfg.MiniWinQuickSites[removeIdx+1:]...)
 			a.notifyDraftChanged()
 		}
-		ui.Row(c).FillWidth().Height(1).Background(th.cardStroke)
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-			ui.TextInput(c, &d.miniNewName).Width(92).Placeholder("名称")
+			ui.TextInput(c, &d.miniNewName).Width(92).Placeholder("新增名称")
 			ui.TextInput(c, &d.miniNewURL).Grow(1).Placeholder("网址（如 bilibili.com）")
-			if ui.Button(c, "添加").Disabled(strings.TrimSpace(d.miniNewName) == "" || strings.TrimSpace(d.miniNewURL) == "").Clicked() {
-				u := normalizeMiniURL(d.miniNewURL, d.cfg.MiniWinSearchEngine)
+			if ui.Button(c, "添加").Disabled(strings.TrimSpace(d.miniNewName) == "" || strings.TrimSpace(d.miniNewURL) == "" || len(d.cfg.MiniWinQuickSites) >= miniTileMaxCount).Clicked() {
+				u := normalizeMiniURLWithEngines(d.miniNewURL, d.cfg.MiniWinSearchEngine, d.cfg.MiniWinCustomEngines)
 				d.cfg.MiniWinQuickSites = append(d.cfg.MiniWinQuickSites, miniWinSite{
 					Name: strings.TrimSpace(d.miniNewName),
 					URL:  u,

@@ -35,9 +35,10 @@ type miniWinManager struct {
 	mu           sync.Mutex
 	session      *mygo.Session
 	proxyEnvOnce sync.Once
-	nextID       int
-	windows      []*miniWin
-	launcherWin  *mygo.Window
+	nextID        int
+	windows       []*miniWin
+	launcherWin   *mygo.Window
+	siteEditorWin *mygo.Window
 }
 
 func detectSystemProxy() miniSystemProxy {
@@ -209,6 +210,10 @@ func (m *miniWinManager) closeAllImmediate() {
 		m.launcherWin.Close()
 		m.launcherWin = nil
 	}
+	if m.siteEditorWin != nil && !m.siteEditorWin.IsDestroyed() {
+		m.siteEditorWin.Close()
+		m.siteEditorWin = nil
+	}
 	list := m.snapshot()
 	for _, mw := range list {
 		mw.destroyImmediate()
@@ -251,18 +256,21 @@ func (m *miniWinManager) openURL(rawInput, ratioOverride string) {
 	m.mu.Unlock()
 
 	cfg := m.app.cfg
-	ratioID := cfg.MiniWinDefaultRatio
-	if ratioOverride != "" {
-		ratioID = miniRatioPresetByID(ratioOverride).ID
-	}
-	sizeTier := cfg.MiniWinDefaultSize
 	uaMode := cfg.MiniWinDefaultUAMode
-	targetURL := normalizeMiniURL(rawInput, cfg.MiniWinSearchEngine)
+	targetURL := normalizeMiniURLWithEngines(rawInput, cfg.MiniWinSearchEngine, cfg.MiniWinCustomEngines)
 
 	// Place new mini-window on the display near the cursor (or primary), staggered slightly for multiple windows.
 	cur := mygo.Screen.CursorScreenPoint()
 	wa := displayWorkAreaForPoint(cur.X, cur.Y)
-	cardW, cardH := calcMiniWinCardSize(ratioID, sizeTier, wa)
+	ratioID, cardW, cardH := resolveMiniWinOpenSize(
+		targetURL,
+		ratioOverride,
+		cfg.MiniWinDefaultRatio,
+		cfg.MiniWinDefaultSize,
+		cfg.MiniWinSiteSizes,
+		wa,
+	)
+	sizeTier := closestMiniSizeTier(ratioID, cardW)
 	avoidTop := !m.app.isBottomAnchoredNow(m.app.layout())
 	baseSlot := calcMiniWinSlotCard(slotCenter, cardW, cardH, wa, avoidTop)
 	stagger := (idx % 4) * 26
@@ -350,6 +358,7 @@ func (m *miniWinManager) openURL(rawInput, ratioOverride string) {
 		mw.stopBoundsAnim()
 		mw.cancelCornerResize()
 		mw.stopDragWatch()
+		mw.stopCompactWatch()
 		m.remove(mw)
 	})
 
@@ -404,6 +413,12 @@ type miniWin struct {
 	win     *mygo.Window
 	webView *mygo.WebView
 
+	isNewTab       bool
+	ntpInput       string
+	ntpEngine      string
+	ntpEngineOpen  bool
+	ntpUserResized bool
+
 	url           string
 	urlDraft      string
 	title         string
@@ -423,10 +438,18 @@ type miniWin struct {
 	zoomOffset    float64
 	appliedZoom   float64
 
-	card          miniRect
-	savedCard     miniRect
-	lastWinBounds mygo.Rectangle
-	lastInputRect mygo.Rectangle
+	card             miniRect
+	savedCard        miniRect
+	preCompactCard   miniRect
+	lastWinBounds    mygo.Rectangle
+	lastInputRect    mygo.Rectangle
+	lastInputCompact bool
+
+	compact          bool
+	compactHovered   bool
+	compactPressed   bool
+	compactDragging  bool
+	compactWatchStop context.CancelFunc
 
 	visState     miniVisState
 	cardOpen     bool
@@ -456,11 +479,15 @@ type miniWin struct {
 	cornerPending     miniCorner
 	cornerPressAt     time.Time
 	cornerStartCur    mygo.Point
+	cornerStartCard   miniRect
 	cornerResizing    bool
 	cornerActive      miniCorner
 	cornerAnchorX     float64
 	cornerAnchorY     float64
 	cornerLockedRatio float64
+	cornerRubberBand  bool
+	cornerSnapCompact bool
+	cornerSnapTarget  miniRect
 	cornerWatchStop   context.CancelFunc
 }
 
@@ -511,6 +538,9 @@ const miniThinScrollbarScript = `(() => {
 
 func (mw *miniWin) effectiveZoomForWidth(contentW int) float64 {
 	mobile := effectiveMiniMobileUA(mw.uaMode, mw.ratioID)
+	if mw.compact || mw.cornerSnapCompact {
+		return calcMiniCompactZoom(contentW, mobile)
+	}
 	base := calcMiniAdaptiveZoom(contentW, mobile)
 	z := math.Round((base+mw.zoomOffset)*100) / 100
 	if z < 0.35 {
@@ -795,26 +825,84 @@ func (mw *miniWin) openInDefaultBrowser() {
 
 func (mw *miniWin) navigateFromDraft() {
 	engine := miniSearchEngines[0]
+	var custom []miniSearchEngine
 	if mw.mgr != nil && mw.mgr.app != nil {
 		engine = mw.mgr.app.cfg.MiniWinSearchEngine
+		custom = mw.mgr.app.cfg.MiniWinCustomEngines
 	}
-	target := normalizeMiniURL(mw.urlDraft, engine)
-	mw.url = target
-	mw.urlDraft = target
-	mw.cardOpen = false
+	if mw.isNewTab && mw.ntpEngine != "" {
+		engine = mw.ntpEngine
+	}
+	target := normalizeMiniURLWithEngines(mw.urlDraft, engine, custom)
+	mw.navigateToURL(target, false)
+}
+
+func (mw *miniWin) rememberSize(ratioID string, w, h int) {
+	if mw == nil || mw.mgr == nil || mw.mgr.app == nil {
+		return
+	}
+	u := mw.url
 	if mw.webView != nil && !mw.webView.IsDestroyed() && mw.webView.Page() != nil {
-		_ = mw.webView.Page().LoadURL(target)
-		mw.webView.Focus()
+		if cur := strings.TrimSpace(mw.webView.Page().URL()); cur != "" {
+			u = cur
+		}
 	}
-	if mw.win != nil && !mw.win.IsDestroyed() {
-		mw.win.Invalidate()
+	mw.mgr.rememberSiteSize(u, ratioID, w, h)
+}
+
+func (mw *miniWin) rememberCurrentSize() {
+	if mw == nil {
+		return
+	}
+	r := mw.card
+	if mw.compact && mw.preCompactCard.W >= miniMinContentW && mw.preCompactCard.H >= miniMinContentH {
+		r = mw.preCompactCard
+	}
+	mw.rememberSize(mw.ratioID, r.W, r.H)
+}
+
+func (m *miniWinManager) rememberSiteSize(rawURL, ratioID string, w, h int) {
+	if m == nil || m.app == nil || w < miniMinContentW || h < miniMinContentH {
+		return
+	}
+	key := miniSiteSizeKey(rawURL)
+	if key == "" {
+		return
+	}
+	entry := miniWinSiteSize{
+		RatioID: miniRatioPresetByID(ratioID).ID,
+		W:       w,
+		H:       h,
+	}
+	apply := func() {
+		if m.app.cfg.MiniWinSiteSizes == nil {
+			m.app.cfg.MiniWinSiteSizes = map[string]miniWinSiteSize{}
+		}
+		if prev, ok := m.app.cfg.MiniWinSiteSizes[key]; ok && prev == entry {
+			return
+		}
+		m.app.cfg.MiniWinSiteSizes[key] = entry
+		if m.app.draft != nil {
+			if m.app.draft.cfg.MiniWinSiteSizes == nil {
+				m.app.draft.cfg.MiniWinSiteSizes = map[string]miniWinSiteSize{}
+			}
+			m.app.draft.cfg.MiniWinSiteSizes[key] = entry
+		}
+		m.app.saveMiniWinQuickSitesAsync()
+	}
+	if m.app.win != nil && !m.app.win.IsDestroyed() {
+		m.app.win.Update(apply)
+	} else {
+		apply()
 	}
 }
 
 func (mw *miniWin) destroyImmediate() {
+	mw.rememberCurrentSize()
 	mw.stopBoundsAnim()
 	mw.cancelCornerResize()
 	mw.stopDragWatch()
+	mw.stopCompactWatch()
 	if mw.webView != nil && !mw.webView.IsDestroyed() {
 		mw.webView.Destroy()
 	}
@@ -823,7 +911,92 @@ func (mw *miniWin) destroyImmediate() {
 	}
 }
 
-// --- Handle Drag & Corner Long-Press Tracking ---
+// --- Handle Drag, Compact Drag/Expand & Corner Long-Press Tracking ---
+
+func (mw *miniWin) stopCompactWatch() {
+	if mw.compactWatchStop != nil {
+		mw.compactWatchStop()
+		mw.compactWatchStop = nil
+	}
+	mw.compactPressed = false
+	mw.compactDragging = false
+}
+
+func (mw *miniWin) beginCompactPress() {
+	if !mw.compact || mw.compactPressed || mw.closing {
+		return
+	}
+	mw.stopBoundsAnim()
+	cur := mygo.Screen.CursorScreenPoint()
+	mw.compactPressed = true
+	mw.compactDragging = false
+	mw.dragStartCur = cur
+	mw.dragStartCard = mw.card
+	mw.dragPrevCur = cur
+	mw.dragPrevAt = time.Now()
+	mw.dragVelX, mw.dragVelY = 0, 0
+
+	ctx, cancel := context.WithCancel(context.Background())
+	mw.compactWatchStop = cancel
+	go func() {
+		ticker := time.NewTicker(12 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if mw.win == nil || mw.win.IsDestroyed() {
+					return
+				}
+				held := leftMouseDown()
+				cur := mygo.Screen.CursorScreenPoint()
+				mw.win.Update(func() {
+					if ctx.Err() != nil || !mw.compactPressed {
+						return
+					}
+					if !held {
+						wasDragging := mw.compactDragging
+						vx, vy := mw.dragVelX, mw.dragVelY
+						mw.stopCompactWatch()
+						if wasDragging {
+							mw.settleAfterDrag(vx, vy)
+						} else {
+							// Clean click on compact mini-window expands it smoothly back to full size.
+							mw.expandFromCompactMode()
+						}
+						mw.win.Invalidate()
+						return
+					}
+					dx := cur.X - mw.dragStartCur.X
+					dy := cur.Y - mw.dragStartCur.Y
+					if !mw.compactDragging && math.Hypot(float64(dx), float64(dy)) >= miniDragThreshold {
+						mw.compactDragging = true
+					}
+					if mw.compactDragging {
+						now := time.Now()
+						if dt := now.Sub(mw.dragPrevAt).Seconds(); dt > 0.002 {
+							instVX := float64(cur.X-mw.dragPrevCur.X) / dt
+							instVY := float64(cur.Y-mw.dragPrevCur.Y) / dt
+							mw.dragVelX = mw.dragVelX*0.55 + instVX*0.45
+							mw.dragVelY = mw.dragVelY*0.55 + instVY*0.45
+							mw.dragPrevCur = cur
+							mw.dragPrevAt = now
+						}
+						next := miniRect{
+							X: mw.dragStartCard.X + dx,
+							Y: mw.dragStartCard.Y + dy,
+							W: mw.dragStartCard.W,
+							H: mw.dragStartCard.H,
+						}
+						mw.applyCardBounds(next)
+						mw.win.Invalidate()
+					}
+				})
+			}
+		}
+	}()
+}
 
 func (mw *miniWin) stopDragWatch() {
 	if mw.dragWatchStop != nil {
@@ -929,10 +1102,12 @@ func (mw *miniWin) cancelCornerResize() {
 	mw.cornerPending = cornerNone
 	mw.cornerResizing = false
 	mw.cornerActive = cornerNone
+	mw.cornerRubberBand = false
+	mw.cornerSnapCompact = false
 }
 
 func (mw *miniWin) beginCornerPress(c miniCorner) {
-	if c == cornerNone || mw.cornerPending != cornerNone || mw.cornerResizing || mw.dragging {
+	if c == cornerNone || mw.compact || mw.cornerPending != cornerNone || mw.cornerResizing || mw.dragging {
 		return
 	}
 	mw.stopBoundsAnim()
@@ -942,6 +1117,8 @@ func (mw *miniWin) beginCornerPress(c miniCorner) {
 	mw.cornerStartCur = mygo.Screen.CursorScreenPoint()
 	mw.cornerResizing = false
 	mw.cornerActive = cornerNone
+	mw.cornerRubberBand = false
+	mw.cornerSnapCompact = false
 
 	ctx, cancel := context.WithCancel(context.Background())
 	mw.cornerWatchStop = cancel
@@ -964,11 +1141,42 @@ func (mw *miniWin) beginCornerPress(c miniCorner) {
 					}
 					if !held {
 						wasResizing := mw.cornerResizing
+						wasSnapped := mw.cornerSnapCompact
+						wasRubber := mw.cornerRubberBand
+						activeCorner := mw.cornerActive
+						anchorX, anchorY := mw.cornerAnchorX, mw.cornerAnchorY
+						lockedRatio := mw.cornerLockedRatio
+						startCard := mw.cornerStartCard
+						snapTarget := mw.cornerSnapTarget
 						mw.cancelCornerResize()
+						if wasResizing && wasSnapped {
+							// Auto-snap into compact mode while remembering pre-resize size for expansion!
+							mw.preCompactCard = startCard
+							mw.enterCompactMode(true, &snapTarget)
+							return
+						}
 						if wasResizing {
-							mw.sizeTier = closestMiniSizeTier(mw.ratioID, mw.card.W)
-							mw.savedCard = mw.card
-							mw.forceApplyZoom()
+							if mw.isNewTab {
+								mw.ntpUserResized = true
+							}
+							if wasRubber {
+								// Gently rebound from rubber-band compression back to clean minimum size.
+								wa := displayWorkAreaForCard(mw.card)
+								minTarget := solveCornerResize(activeCorner, anchorX, anchorY, anchorX, anchorY, lockedRatio, wa)
+								if minTarget.W > 0 && minTarget.H > 0 {
+									mw.sizeTier = closestMiniSizeTier(mw.ratioID, minTarget.W)
+									mw.savedCard = minTarget
+									mw.rememberSize(mw.ratioID, minTarget.W, minTarget.H)
+									mw.animateToCard(minTarget, springSnap, false, 0, 0, func() {
+										mw.forceApplyZoom()
+									})
+								}
+							} else {
+								mw.sizeTier = closestMiniSizeTier(mw.ratioID, mw.card.W)
+								mw.savedCard = mw.card
+								mw.rememberSize(mw.ratioID, mw.card.W, mw.card.H)
+								mw.forceApplyZoom()
+							}
 							if mw.mgr != nil {
 								mw.mgr.notifyIsland()
 							}
@@ -986,6 +1194,7 @@ func (mw *miniWin) beginCornerPress(c miniCorner) {
 						if time.Since(mw.cornerPressAt) >= time.Duration(miniCornerLongMs)*time.Millisecond {
 							mw.cornerResizing = true
 							mw.cornerActive = mw.cornerPending
+							mw.cornerStartCard = mw.card
 							mw.cornerAnchorX, mw.cornerAnchorY = cornerAnchor(mw.card, mw.cornerActive)
 							mw.cornerLockedRatio = miniRatioPresetByID(mw.ratioID).ratio()
 							mw.win.Invalidate()
@@ -995,14 +1204,36 @@ func (mw *miniWin) beginCornerPress(c miniCorner) {
 						return
 					}
 					wa := displayWorkAreaForCard(mw.card)
-					next := solveCornerResize(
+					next, rubberBand, snapCompact := solveCornerResizeWithCompact(
 						mw.cornerActive,
 						mw.cornerAnchorX, mw.cornerAnchorY,
 						float64(cur.X), float64(cur.Y),
-						mw.cornerLockedRatio,
+						mw.ratioID,
 						wa,
+						mw.cornerSnapCompact,
 					)
-					if next.W > 0 && next.H > 0 {
+					if next.W <= 0 || next.H <= 0 {
+						return
+					}
+					if snapCompact != mw.cornerSnapCompact {
+						mw.cornerSnapCompact = snapCompact
+						mw.cornerRubberBand = rubberBand
+						if snapCompact {
+							// Magnetic detent: spring smoothly down to the compact preview size!
+							mw.cornerSnapTarget = next
+							mw.syncAdaptiveZoomForWidth(next.W)
+							mw.animateToCard(next, springSnap, false, 0, 0, nil)
+						} else {
+							// Dragged back out past hysteresis threshold: seamlessly resume live resize.
+							mw.stopBoundsAnim()
+							mw.applyCardBounds(next)
+							mw.syncAdaptiveZoomForWidth(next.W)
+						}
+						mw.win.Invalidate()
+						return
+					}
+					mw.cornerRubberBand = rubberBand
+					if !snapCompact {
 						mw.applyCardBounds(next)
 						mw.syncAdaptiveZoomForWidth(next.W)
 						mw.win.Invalidate()
@@ -1023,9 +1254,14 @@ func leftMouseDown() bool {
 func (mw *miniWin) render(c *ui.Context) {
 	c.Root().Background(ui.Transparent)
 	dark := c.Theme().Dark
-	if c.Shortcut(0, ui.KeyEscape) && mw.cardOpen {
-		mw.cardOpen = false
-		mw.win.Invalidate()
+	if c.Shortcut(0, ui.KeyEscape) {
+		if mw.cardOpen {
+			mw.cardOpen = false
+			mw.win.Invalidate()
+		} else if mw.ntpEngineOpen {
+			mw.ntpEngineOpen = false
+			mw.win.Invalidate()
+		}
 	}
 
 	root := ui.Box(c).Fill()
@@ -1071,6 +1307,43 @@ func (mw *miniWin) render(c *ui.Context) {
 	}
 	hudAnim := root.AnimateTo("resizeHud", hudTarget, ui.Snappy)
 
+	// Compact (Android-style tiny floating window) spring animations.
+	compactTarget := float32(0)
+	handleTarget := float32(1)
+	if mw.compact {
+		compactTarget = 1
+		handleTarget = 0
+	}
+	compactAnim := root.AnimateTo("compactMode", compactTarget, ui.Animation{
+		Spring: ui.SpringOptions{Duration: 260 * time.Millisecond, Bounce: 0.14},
+	})
+	handleVis := root.AnimateTo("handleVis", handleTarget, ui.Animation{
+		Duration: 180 * time.Millisecond,
+		Ease:     ui.EaseOut,
+	})
+
+	// Compact hover micro-expand (GPU transform inside shadow padding, zero WebView reflow).
+	compactScaleTarget := float32(1.0)
+	compactHintTarget := float32(0.0)
+	if mw.compact {
+		if mw.compactDragging {
+			compactScaleTarget = 1.04
+			compactHintTarget = 0.0
+		} else if mw.compactPressed {
+			compactScaleTarget = 1.03
+			compactHintTarget = 0.85
+		} else if mw.compactHovered {
+			compactScaleTarget = 1.07
+			compactHintTarget = 1.0
+		}
+	}
+	compactScale := root.AnimateTo("compactScale", compactScaleTarget, ui.Animation{
+		Spring: ui.SpringOptions{Duration: 220 * time.Millisecond, Bounce: 0.24},
+	})
+	compactHint := root.AnimateTo("compactHint", compactHintTarget, ui.Animation{
+		Spring: ui.SpringOptions{Duration: 200 * time.Millisecond, Bounce: 0.14},
+	})
+
 	accent := ui.Hex("#f4f4f6")
 	if !dark {
 		accent = ui.Hex("#18181b")
@@ -1094,6 +1367,7 @@ func (mw *miniWin) render(c *ui.Context) {
 	// Main rounded card shell positioned cleanly below the external floating handle gutter.
 	cardW := float32(mw.card.W)
 	cardH := float32(mw.card.H)
+	cardRadius := float32(miniCornerRadius)*(1-compactAnim) + float32(miniCompactRadius)*compactAnim
 	cardBg := ui.Hex("#141418")
 	if !dark {
 		cardBg = ui.Hex("#ffffff")
@@ -1102,7 +1376,16 @@ func (mw *miniWin) render(c *ui.Context) {
 	shadowAlpha := float32(0.38)
 	shadowBlur := float32(16)
 	shadowY := float32(5)
-	if mw.dragging || mw.cornerResizing {
+	if mw.compact {
+		shadowAlpha = 0.34 + 0.12*compactHint
+		shadowBlur = 13 + 5*compactHint
+		shadowY = 4 + 3*compactHint
+		if mw.compactDragging {
+			shadowAlpha = 0.46
+			shadowBlur = 18
+			shadowY = 7
+		}
+	} else if mw.dragging || mw.cornerResizing {
 		shadowAlpha = 0.48
 		shadowBlur = 22
 		shadowY = 8
@@ -1112,85 +1395,153 @@ func (mw *miniWin) render(c *ui.Context) {
 		shadowY = 3
 	}
 
+	totalScale := visScale * compactScale
+
 	root.Children(func() {
 		// 1. External floating handle capsule centered OUTSIDE above the top edge of the card.
-		handleW := float32(miniHandleHitW)
-		handleH := float32(miniHandleHitH)
-		handleX := float32(miniShadowPad) + (cardW-handleW)/2
-		handleY := float32(miniTopGutter-miniHandleHitH) - 4
-		hdr := ui.Box(c).Absolute().
-			Left(handleX).Top(handleY).Size(handleW, handleH).
-			Opacity(visAlpha).
-			Cursor(ui.CursorGrab)
-		if mw.dragging {
-			hdr.Cursor(ui.CursorGrabbing)
-		}
-		if hdr.Pressed() && !mw.handlePressed {
-			mw.beginHandlePress()
-		}
-		hdrHot := float32(0)
-		if hdr.Hovered() || mw.handlePressed || mw.cardOpen {
-			hdrHot = 1
-		}
-		pillAnim := hdr.AnimateTo("pillHot", hdrHot, ui.Snappy)
-		hdr.Draw(func(p *ui.Painter, r ui.Rect) {
-			// Single minimalist borderless floating grabber pill above the window.
-			bw := 44 + 16*pillAnim
-			bh := 5.0 + 1.5*pillAnim
-			bx := r.X + (r.W-bw)/2
-			by := r.Y + (r.H-bh)/2 + 2
-			barR := rect(bx, by, bw, bh)
-			p.Shadow(barR, bh/2, 0, 1.5, 6, 0, ui.RGBA(0, 0, 0, 0.28+0.12*pillAnim))
-			barCol := ui.RGBA(235, 236, 244, 0.46+0.40*pillAnim)
-			if !dark {
-				barCol = ui.RGBA(28, 28, 34, 0.36+0.36*pillAnim)
-			}
-			if mw.cardOpen {
-				barCol = accent.Alpha(0.94)
-			}
-			p.Fill(barR, barCol, bh/2)
-			if mw.loading {
-				el := time.Since(mw.loadStart).Seconds()
-				frac := float32(1 - math.Exp(-el*1.8))
-				if frac < 0.15 {
-					frac = 0.15
+		// Smoothly fades out and becomes non-interactive in compact mode.
+		if !mw.compact || handleVis > 0.01 {
+			handleW := float32(miniHandleHitW)
+			handleH := float32(miniHandleHitH)
+			handleX := float32(miniShadowPad) + (cardW-handleW)/2
+			handleY := float32(miniTopGutter-miniHandleHitH) - 4 + 6*(1-handleVis)
+			hdr := ui.Box(c).Absolute().
+				Left(handleX).Top(handleY).Size(handleW, handleH).
+				Opacity(visAlpha * handleVis)
+			if mw.compact {
+				hdr.PassThrough()
+			} else {
+				hdr.Cursor(ui.CursorGrab)
+				if mw.dragging {
+					hdr.Cursor(ui.CursorGrabbing)
 				}
-				if frac > 0.92 {
-					frac = 0.92
+				if hdr.Pressed() && !mw.handlePressed {
+					mw.beginHandlePress()
 				}
-				p.Fill(rect(bx, by, bw*frac, bh), accent.Alpha(0.95), bh/2)
 			}
-		})
+			hdrHot := float32(0)
+			if !mw.compact && (hdr.Hovered() || mw.handlePressed || mw.cardOpen) {
+				hdrHot = 1
+			}
+			pillAnim := hdr.AnimateTo("pillHot", hdrHot, ui.Snappy)
+			hdr.Draw(func(p *ui.Painter, r ui.Rect) {
+				// Single minimalist borderless floating grabber pill above the window.
+				bw := 44 + 16*pillAnim
+				bh := 5.0 + 1.5*pillAnim
+				bx := r.X + (r.W-bw)/2
+				by := r.Y + (r.H-bh)/2 + 2
+				barR := rect(bx, by, bw, bh)
+				p.Shadow(barR, bh/2, 0, 1.5, 6, 0, ui.RGBA(0, 0, 0, 0.28+0.12*pillAnim))
+				barCol := ui.RGBA(235, 236, 244, 0.46+0.40*pillAnim)
+				if !dark {
+					barCol = ui.RGBA(28, 28, 34, 0.36+0.36*pillAnim)
+				}
+				if mw.cardOpen {
+					barCol = accent.Alpha(0.94)
+				}
+				p.Fill(barR, barCol, bh/2)
+				if mw.loading {
+					el := time.Since(mw.loadStart).Seconds()
+					frac := float32(1 - math.Exp(-el*1.8))
+					if frac < 0.15 {
+						frac = 0.15
+					}
+					if frac > 0.92 {
+						frac = 0.92
+					}
+					p.Fill(rect(bx, by, bw*frac, bh), accent.Alpha(0.95), bh/2)
+				}
+			})
+		}
 
 		// 2. Completely borderless rounded webpage card (no top bar, no border, no green dot).
 		shell := ui.Box(c).Absolute().
 			Left(miniShadowPad).Top(miniTopGutter).
 			Size(cardW, cardH).
-			Radius(miniCornerRadius).
-			Scale(visScale, visScale).
+			Radius(cardRadius).
+			Scale(totalScale, totalScale).
 			Opacity(visAlpha).
 			Shadow(0, shadowY, shadowBlur, 0, ui.RGBA(0, 0, 0, shadowAlpha))
 
 		shell.Children(func() {
-			inner := ui.Box(c).Fill().Radius(miniCornerRadius).Clip().Background(cardBg)
-			if mw.cornerResizing {
-				inner.Border(1.5, accent.Alpha(0.85))
-			} else if pulseMix > 0.01 {
+			inner := ui.Box(c).Fill().Radius(cardRadius).Clip().Background(cardBg)
+			switch {
+			case mw.cornerResizing:
+				bAlpha := float32(0.85)
+				if mw.cornerSnapCompact {
+					bAlpha = 0.96
+				}
+				inner.Border(1.5, accent.Alpha(bAlpha))
+			case pulseMix > 0.01:
 				inner.Border(1.5, accent.Alpha(pulseMix*0.85))
+			case compactAnim > 0.01:
+				rimAlpha := 0.16*compactAnim + 0.32*compactHint
+				inner.Border(1.2, accent.Alpha(rimAlpha))
 			}
 			inner.Children(func() {
-				if mw.webView != nil && !mw.webView.IsDestroyed() {
-					ui.WebView(c, mw.webView).Fill().Radius(miniCornerRadius)
+				if mw.isNewTab {
+					mw.renderNewTabPage(c, cardW, cardH, dark, accent)
+				} else if mw.webView != nil && !mw.webView.IsDestroyed() {
+					ui.WebView(c, mw.webView).Fill().Radius(cardRadius)
 				} else {
 					ui.Box(c).Fill().Background(cardBg)
 				}
 			})
 
-			// 3. Four-corner long-press resize hit zones & smooth arc progress overlay.
-			mw.renderCornerOverlays(c, cardW, cardH, accent, hudAnim)
+			// 2b. Compact mode interaction shield + hover micro-expand hint + click-to-expand / free drag.
+			if mw.compact || compactHint > 0.01 {
+				cover := ui.Box(c).Absolute().Fill().Radius(cardRadius)
+				if !mw.compact {
+					cover.PassThrough()
+				} else {
+					if mw.compactDragging {
+						cover.Cursor(ui.CursorGrabbing)
+					} else {
+						cover.Cursor(ui.CursorPointer)
+					}
+					hov := cover.Hovered()
+					if hov != mw.compactHovered {
+						mw.compactHovered = hov
+						c.Invalidate()
+					}
+					if cover.Pressed() && !mw.compactPressed {
+						mw.beginCompactPress()
+					}
+				}
+				cover.Draw(func(p *ui.Painter, bounds ui.Rect) {
+					if compactHint > 0.01 {
+						// Gentle frosted scrim + centered expand-arrows badge signaling click to expand.
+						p.Fill(bounds, ui.RGBA(0, 0, 0, 0.16*compactHint), cardRadius)
+						badgeSize := float32(34)
+						bx := bounds.X + (bounds.W-badgeSize)/2
+						by := bounds.Y + (bounds.H-badgeSize)/2
+						sc := 0.76 + 0.24*compactHint
+						p.Transform(ui.Scaling(sc, sc), bx+badgeSize/2, by+badgeSize/2, func() {
+							br := rect(bx, by, badgeSize, badgeSize)
+							p.Shadow(br, badgeSize/2, 0, 3, 10, 0, ui.RGBA(0, 0, 0, 0.32*compactHint))
+							badgeBg := ui.RGBA(20, 20, 24, 0.86*compactHint)
+							badgeStroke := ui.RGBA(255, 255, 255, 0.24*compactHint)
+							iconCol := ui.RGBA(248, 248, 252, 0.96*compactHint)
+							if !dark {
+								badgeBg = ui.RGBA(252, 252, 254, 0.90*compactHint)
+								badgeStroke = ui.RGBA(0, 0, 0, 0.14*compactHint)
+								iconCol = ui.RGBA(24, 24, 27, 0.94*compactHint)
+							}
+							p.Fill(br, badgeBg, badgeSize/2)
+							p.Stroke(br, badgeStroke, badgeSize/2, 1)
+							drawMiniIconExpand(p, bx+badgeSize/2, by+badgeSize/2, iconCol, compactHint)
+						})
+					}
+				})
+			}
+
+			// 3. Four-corner long-press resize hit zones & smooth arc progress overlay (disabled in compact mode).
+			if !mw.compact {
+				mw.renderCornerOverlays(c, cardW, cardH, accent, hudAnim)
+			}
 
 			// 4. Floating Handle Control Card overlay (rendered directly over WebView2 with spring animation).
-			if mw.cardOpen || cardAnim > 0.01 {
+			if !mw.compact && (mw.cardOpen || cardAnim > 0.01) {
 				mw.renderControlCardOverlay(c, cardW, cardH, cardAnim, dark, accent)
 			}
 
@@ -1269,141 +1620,230 @@ func (mw *miniWin) renderCornerOverlays(c *ui.Context, cardW, cardH float32, acc
 			}
 		}
 
-		// Floating centered live dimension & ratio HUD during corner resize.
+		// Floating centered live dimension, rubber-band, or compact auto-snap HUD during corner resize.
 		if hudAnim > 0.02 {
 			cw := mw.card.W
 			ch := max(1, mw.card.H-miniHeaderH)
 			txt := fmt.Sprintf("%d × %d  ·  %s", cw, ch, mw.ratioID)
-			tw := measure(p, txt, 12.5)
-			hw := tw + 26
-			hh := float32(30)
+			fontSize := float32(12.5)
+			if mw.cornerSnapCompact {
+				if bounds.W < 155 {
+					txt = "松手进入迷你"
+				} else {
+					txt = "迷你小窗 · 松手完成"
+				}
+				fontSize = 11.5
+			} else if mw.cornerRubberBand {
+				if bounds.W < 175 {
+					txt = "继续缩小吸附"
+				} else {
+					txt = "继续缩小进入迷你小窗"
+				}
+				fontSize = 11.5
+			}
+			tw := measure(p, txt, fontSize)
+			hw := min(bounds.W-16, tw+24)
+			if hw < 72 {
+				hw = max(48, bounds.W-12)
+			}
+			hh := float32(29)
 			hx := bounds.X + (bounds.W-hw)/2
 			hy := bounds.Y + (bounds.H-hh)/2
 			sc := 0.86 + 0.14*hudAnim
 			p.Transform(ui.Scaling(sc, sc), hx+hw/2, hy+hh/2, func() {
 				hudR := rect(hx, hy, hw, hh)
-				p.Shadow(hudR, 15, 0, 4, 14, 0, ui.RGBA(0, 0, 0, 0.35*hudAnim))
-				p.Fill(hudR, ui.RGBA(16, 16, 20, 0.90*hudAnim), 15)
-				p.Stroke(hudR, accent.Alpha(0.55*hudAnim), 15, 1)
-				p.Text(hx+13, hy+7.5, txt, 12.5, ui.RGBA(250, 250, 252, hudAnim))
+				p.Shadow(hudR, 14.5, 0, 4, 14, 0, ui.RGBA(0, 0, 0, 0.35*hudAnim))
+				p.Fill(hudR, ui.RGBA(16, 16, 20, 0.90*hudAnim), 14.5)
+				strokeAlpha := float32(0.55)
+				if mw.cornerSnapCompact {
+					strokeAlpha = 0.88
+				}
+				p.Stroke(hudR, accent.Alpha(strokeAlpha*hudAnim), 14.5, 1)
+				p.Clip(hudR, 14.5, func() {
+					tx := hx + (hw-tw)/2
+					if tx < hx+8 {
+						tx = hx + 8
+					}
+					p.Text(tx, hy+7, txt, fontSize, ui.RGBA(250, 250, 252, hudAnim))
+				})
 			})
 		}
 	})
 }
 
-// --- Crisp Mathematically Centered Vector Icons for Control Card ---
+// --- Bold, Refined, Animated Vector Icons for Control Card ---
 
-func drawMiniIconBack(p *ui.Painter, cx, cy float32, col ui.Color) {
+func drawMiniIconBack(p *ui.Painter, cx, cy float32, col ui.Color, anim float32) {
+	dx := -2.0 * anim
 	var path ui.Path
-	path.MoveTo(cx+2.0, cy-4.5).LineTo(cx-2.4, cy).LineTo(cx+2.0, cy+4.5)
+	path.MoveTo(cx+2.2+dx, cy-4.8).LineTo(cx-2.6+dx, cy).LineTo(cx+2.2+dx, cy+4.8)
 	path.Cap(ui.RoundCap)
-	p.StrokePath(&path, 1.65, col)
+	p.StrokePath(&path, 2.15, col)
 }
 
-func drawMiniIconForward(p *ui.Painter, cx, cy float32, col ui.Color) {
+func drawMiniIconForward(p *ui.Painter, cx, cy float32, col ui.Color, anim float32) {
+	dx := 2.0 * anim
 	var path ui.Path
-	path.MoveTo(cx-2.0, cy-4.5).LineTo(cx+2.4, cy).LineTo(cx-2.0, cy+4.5)
+	path.MoveTo(cx-2.2+dx, cy-4.8).LineTo(cx+2.6+dx, cy).LineTo(cx-2.2+dx, cy+4.8)
 	path.Cap(ui.RoundCap)
-	p.StrokePath(&path, 1.65, col)
+	p.StrokePath(&path, 2.15, col)
 }
 
-func drawMiniIconReload(p *ui.Painter, cx, cy float32, col ui.Color) {
-	strokeArc(p, cx, cy, 4.7, -50, 285, 1.55, col)
-	var arrow ui.Path
-	arrow.MoveTo(cx+1.6, cy-4.9).LineTo(cx+4.7, cy-4.4).LineTo(cx+4.2, cy-1.3)
-	arrow.Cap(ui.RoundCap)
-	p.StrokePath(&arrow, 1.5, col)
+func drawMiniIconReload(p *ui.Painter, cx, cy float32, col ui.Color, anim float32) {
+	rot := 75 * anim
+	p.Transform(ui.Rotation(rot), cx, cy, func() {
+		strokeArc(p, cx, cy, 4.9, -46, 282, 2.0, col)
+		var head ui.Path
+		head.MoveTo(cx+1.6, cy-5.8).LineTo(cx+5.5, cy-4.5).LineTo(cx+3.6, cy-1.0).Close()
+		p.FillPath(&head, col)
+	})
 }
 
-func drawMiniIconClose(p *ui.Painter, cx, cy float32, col ui.Color) {
-	var a, b ui.Path
-	a.MoveTo(cx-3.8, cy-3.8).LineTo(cx+3.8, cy+3.8)
-	a.Cap(ui.RoundCap)
-	b.MoveTo(cx+3.8, cy-3.8).LineTo(cx-3.8, cy+3.8)
-	b.Cap(ui.RoundCap)
-	p.StrokePath(&a, 1.6, col)
-	p.StrokePath(&b, 1.6, col)
+func drawMiniIconClose(p *ui.Painter, cx, cy float32, col ui.Color, anim float32) {
+	sc := 1.0 + 0.06*anim
+	p.Transform(ui.Rotation(90*anim).Then(ui.Scaling(sc, sc)), cx, cy, func() {
+		var a, b ui.Path
+		a.MoveTo(cx-4.1, cy-4.1).LineTo(cx+4.1, cy+4.1)
+		a.Cap(ui.RoundCap)
+		b.MoveTo(cx+4.1, cy-4.1).LineTo(cx-4.1, cy+4.1)
+		b.Cap(ui.RoundCap)
+		p.StrokePath(&a, 2.1, col)
+		p.StrokePath(&b, 2.1, col)
+	})
 }
 
-func drawMiniIconPin(p *ui.Painter, cx, cy float32, col ui.Color, pinned bool) {
-	p.Transform(ui.Rotation(42), cx, cy, func() {
+func drawMiniIconPin(p *ui.Painter, cx, cy float32, col ui.Color, pinned bool, anim, pinAnim float32) {
+	angle := 42 - 14*pinAnim - 6*anim
+	dy := 0.9*pinAnim - 0.5*anim
+	p.Transform(ui.Rotation(angle), cx, cy+dy, func() {
+		// Top flat cap bar + sculpted tapered pin body + bold needle.
+		var capBar ui.Path
+		capBar.MoveTo(cx-3.1, cy+dy-5.5).LineTo(cx+3.1, cy+dy-5.5)
+		capBar.Cap(ui.RoundCap)
+		p.StrokePath(&capBar, 1.9, col)
+
 		var body ui.Path
-		body.MoveTo(cx-2.6, cy-5.2).
-			LineTo(cx+2.6, cy-5.2).
-			LineTo(cx+2.1, cy-1.0).
-			LineTo(cx+3.8, cy+1.0).
-			LineTo(cx-3.8, cy+1.0).
-			LineTo(cx-2.1, cy-1.0).
+		body.MoveTo(cx-2.4, cy+dy-5.2).
+			LineTo(cx+2.4, cy+dy-5.2).
+			LineTo(cx+2.1, cy+dy-1.2).
+			LineTo(cx+4.1, cy+dy+1.1).
+			LineTo(cx-4.1, cy+dy+1.1).
+			LineTo(cx-2.1, cy+dy-1.2).
 			Close()
 		if pinned {
 			p.FillPath(&body, col)
 		} else {
 			body.Cap(ui.RoundCap)
-			p.StrokePath(&body, 1.35, col)
+			p.StrokePath(&body, 1.85, col)
 		}
 		var needle ui.Path
-		needle.MoveTo(cx, cy+1.2).LineTo(cx, cy+5.8)
+		needle.MoveTo(cx, cy+dy+1.4).LineTo(cx, cy+dy+6.0)
 		needle.Cap(ui.RoundCap)
-		p.StrokePath(&needle, 1.5, col)
+		p.StrokePath(&needle, 2.0, col)
 	})
 }
 
-func drawMiniIconExternal(p *ui.Painter, cx, cy float32, col ui.Color) {
-	// Rounded box with open top-right corner.
+func drawMiniIconExternal(p *ui.Painter, cx, cy float32, col ui.Color, anim float32) {
+	// Bold rounded frame with open top-right corner.
 	var box ui.Path
-	box.MoveTo(cx-0.6, cy-4.4).
-		LineTo(cx-3.6, cy-4.4).
-		LineTo(cx-4.6, cy-3.4).
-		LineTo(cx-4.6, cy+3.6).
-		LineTo(cx-3.6, cy+4.6).
-		LineTo(cx+3.4, cy+4.6).
-		LineTo(cx+4.4, cy+3.6).
-		LineTo(cx+4.4, cy+0.6)
+	box.MoveTo(cx-0.6, cy-4.8).
+		LineTo(cx-3.6, cy-4.8).
+		LineTo(cx-4.9, cy-3.5).
+		LineTo(cx-4.9, cy+3.6).
+		LineTo(cx-3.6, cy+4.9).
+		LineTo(cx+3.5, cy+4.9).
+		LineTo(cx+4.8, cy+3.6).
+		LineTo(cx+4.8, cy+0.6)
 	box.Cap(ui.RoundCap)
-	p.StrokePath(&box, 1.45, col)
+	p.StrokePath(&box, 1.9, col.Alpha(0.84))
 
-	// Diagonal arrow exiting top-right.
+	// Bold diagonal exit arrow sliding smoothly outward on hover.
+	d := 1.5 * anim
 	var shaft ui.Path
-	shaft.MoveTo(cx-0.6, cy+0.6).LineTo(cx+4.6, cy-4.6)
+	shaft.MoveTo(cx-0.8+d*0.5, cy+0.8-d*0.5).LineTo(cx+4.8+d, cy-4.8-d)
 	shaft.Cap(ui.RoundCap)
-	p.StrokePath(&shaft, 1.5, col)
+	p.StrokePath(&shaft, 2.05, col)
 
 	var head ui.Path
-	head.MoveTo(cx+1.4, cy-4.6).LineTo(cx+4.6, cy-4.6).LineTo(cx+4.6, cy-1.4)
+	head.MoveTo(cx+1.2+d, cy-4.8-d).LineTo(cx+4.8+d, cy-4.8-d).LineTo(cx+4.8+d, cy-1.2-d)
 	head.Cap(ui.RoundCap)
-	p.StrokePath(&head, 1.5, col)
+	p.StrokePath(&head, 2.05, col)
 }
 
-func drawMiniIconMinimize(p *ui.Painter, cx, cy float32, col ui.Color) {
-	// Top capsule bar (Dynamic Island cue) + upward chevron below.
-	p.Fill(rect(cx-5.2, cy-4.6, 10.4, 2.2), col.Alpha(0.92), 1.1)
+func drawMiniIconMinimize(p *ui.Painter, cx, cy float32, col ui.Color, anim float32) {
+	// Bold Dynamic Island top capsule + upward chevron gliding cleanly toward it on hover.
+	capW := 11.4 + 1.4*anim
+	p.Fill(rect(cx-capW/2, cy-5.2, capW, 2.7), col.Alpha(0.95), 1.35)
+	dy := -1.8 * anim
 	var chev ui.Path
-	chev.MoveTo(cx-3.4, cy+3.2).LineTo(cx, cy-0.2).LineTo(cx+3.4, cy+3.2)
+	chev.MoveTo(cx-3.9, cy+3.6+dy).LineTo(cx, cy-0.3+dy).LineTo(cx+3.9, cy+3.6+dy)
 	chev.Cap(ui.RoundCap)
-	p.StrokePath(&chev, 1.6, col)
+	p.StrokePath(&chev, 2.1, col)
 }
 
-func drawMiniIconAudio(p *ui.Painter, cx, cy float32, col ui.Color, muted bool) {
+// drawMiniIconCompact draws a bold, animated Android PiP / miniaturized floating-window icon.
+func drawMiniIconCompact(p *ui.Painter, cx, cy float32, col ui.Color, anim float32) {
+	outer := rect(cx-6.1, cy-5.0, 12.2, 10.0)
+	p.Stroke(outer, col.Alpha(0.80), 2.7, 1.85)
+	// Solid miniature window block in bottom-right corner with gentle hover scale.
+	sc := 1.0 + 0.10*anim
+	bx, by, bw, bh := cx-0.2, cy-0.3, float32(4.7), float32(3.9)
+	p.Transform(ui.Scaling(sc, sc), bx+bw/2, by+bh/2, func() {
+		p.Fill(rect(bx, by, bw, bh), col, 1.35)
+	})
+	// Bold inward diagonal arrow gliding smoothly toward the miniature block.
+	d := 1.2 * anim
+	var shaft ui.Path
+	shaft.MoveTo(cx-3.8+d*0.5, cy-2.8+d*0.4).LineTo(cx-1.3+d, cy-0.8+d*0.8)
+	shaft.Cap(ui.RoundCap)
+	p.StrokePath(&shaft, 1.85, col)
+	var head ui.Path
+	head.MoveTo(cx-3.2+d, cy-0.8+d*0.8).LineTo(cx-1.2+d, cy-0.8+d*0.8).LineTo(cx-1.2+d, cy-2.6+d*0.8)
+	head.Cap(ui.RoundCap)
+	p.StrokePath(&head, 1.75, col)
+}
+
+// drawMiniIconExpand draws bold opposite outward diagonal arrows that expand smoothly on hover.
+func drawMiniIconExpand(p *ui.Painter, cx, cy float32, col ui.Color, anim float32) {
+	d := 1.4 * anim
+	var shaft1, shaft2, head1, head2 ui.Path
+	shaft1.MoveTo(cx+1.0, cy-1.0).LineTo(cx+4.5+d, cy-4.5-d)
+	shaft1.Cap(ui.RoundCap)
+	head1.MoveTo(cx+1.3+d, cy-4.5-d).LineTo(cx+4.5+d, cy-4.5-d).LineTo(cx+4.5+d, cy-1.3-d)
+	head1.Cap(ui.RoundCap)
+
+	shaft2.MoveTo(cx-1.0, cy+1.0).LineTo(cx-4.5-d, cy+4.5+d)
+	shaft2.Cap(ui.RoundCap)
+	head2.MoveTo(cx-1.3-d, cy+4.5+d).LineTo(cx-4.5-d, cy+4.5+d).LineTo(cx-4.5-d, cy+1.3+d)
+	head2.Cap(ui.RoundCap)
+
+	p.StrokePath(&shaft1, 2.05, col)
+	p.StrokePath(&head1, 2.05, col)
+	p.StrokePath(&shaft2, 2.05, col)
+	p.StrokePath(&head2, 2.05, col)
+}
+
+func drawMiniIconAudio(p *ui.Painter, cx, cy float32, col ui.Color, muted bool, anim float32) {
 	var spk ui.Path
-	spk.MoveTo(cx-5.0, cy-2.0).
-		LineTo(cx-2.4, cy-2.0).
-		LineTo(cx+0.6, cy-4.4).
-		LineTo(cx+0.6, cy+4.4).
-		LineTo(cx-2.4, cy+2.0).
-		LineTo(cx-5.0, cy+2.0).
+	spk.MoveTo(cx-5.4, cy-2.2).
+		LineTo(cx-2.4, cy-2.2).
+		LineTo(cx+0.8, cy-4.9).
+		LineTo(cx+0.8, cy+4.9).
+		LineTo(cx-2.4, cy+2.2).
+		LineTo(cx-5.4, cy+2.2).
 		Close()
 	p.FillPath(&spk, col)
 	if muted {
 		var s1, s2 ui.Path
-		s1.MoveTo(cx+2.4, cy-2.2).LineTo(cx+5.6, cy+2.2)
+		s1.MoveTo(cx+2.4, cy-2.4).LineTo(cx+5.9, cy+2.4)
 		s1.Cap(ui.RoundCap)
-		s2.MoveTo(cx+5.6, cy-2.2).LineTo(cx+2.4, cy+2.2)
+		s2.MoveTo(cx+5.9, cy-2.4).LineTo(cx+2.4, cy+2.4)
 		s2.Cap(ui.RoundCap)
-		p.StrokePath(&s1, 1.45, col)
-		p.StrokePath(&s2, 1.45, col)
+		p.StrokePath(&s1, 1.95, col)
+		p.StrokePath(&s2, 1.95, col)
 	} else {
-		strokeArc(p, cx+1.0, cy, 3.0, -45, 90, 1.4, col)
-		strokeArc(p, cx+1.0, cy, 5.2, -48, 96, 1.3, col.Alpha(0.65))
+		strokeArc(p, cx+1.0, cy, 3.1+0.5*anim, -46, 92, 1.85, col)
+		strokeArc(p, cx+1.0, cy, 5.4+0.9*anim, -48, 96, 1.75, col.Alpha(0.68+0.28*anim))
 	}
 }
 
@@ -1480,13 +1920,20 @@ func (mw *miniWin) renderControlCardOverlay(c *ui.Context, cardW, cardH, anim fl
 		card.PassThrough()
 	}
 
-	// Mathematically centered square vector icon button for Row 1.
-	navIconBtn := func(key string, active, disabled bool, draw func(p *ui.Painter, cx, cy float32, col ui.Color)) bool {
+	iconSpring := ui.Animation{Spring: ui.SpringOptions{Duration: 230 * time.Millisecond, Bounce: 0.26}}
+
+	// Mathematically centered square animated vector icon button for Row 1.
+	navIconBtn := func(key string, active, disabled bool, draw func(p *ui.Painter, cx, cy float32, col ui.Color, hAnim float32)) bool {
 		b := ui.Box(c.Key(key)).Size(30, 30).Radius(9)
 		if !disabled {
 			b.Cursor(ui.CursorPointer)
 		}
 		hovered := !disabled && b.Hovered()
+		hovT := float32(0)
+		if hovered {
+			hovT = 1
+		}
+		hAnim := b.AnimateTo("hov", hovT, iconSpring)
 		switch {
 		case active:
 			b.Background(surfaceActive).Border(1, activeStroke)
@@ -1504,16 +1951,26 @@ func (mw *miniWin) renderControlCardOverlay(c *ui.Context, cardW, cardH, anim fl
 			col = txtMain
 		}
 		b.Draw(func(p *ui.Painter, r ui.Rect) {
-			draw(p, r.X+r.W/2, r.Y+r.H/2, col)
+			draw(p, r.X+r.W/2, r.Y+r.H/2, col, hAnim)
 		})
 		return !disabled && b.Clicked()
 	}
 
-	// Equal-width pure vector icon button for Row 2.
-	actionIconBtn := func(key string, active, danger bool, draw func(p *ui.Painter, cx, cy float32, col ui.Color)) bool {
+	// Equal-width pure animated vector icon button for Row 2.
+	actionIconBtn := func(key string, active, danger bool, draw func(p *ui.Painter, cx, cy float32, col ui.Color, hAnim, aAnim float32)) bool {
 		b := ui.Box(c.Key(key)).Grow(1).Height(34).Radius(10).Cursor(ui.CursorPointer)
 		hovered := b.Hovered()
-		col := txtMain.Alpha(0.80)
+		hovT := float32(0)
+		if hovered {
+			hovT = 1
+		}
+		actT := float32(0)
+		if active {
+			actT = 1
+		}
+		hAnim := b.AnimateTo("hov", hovT, iconSpring)
+		aAnim := b.AnimateTo("act", actT, iconSpring)
+		col := txtMain.Alpha(0.82)
 		switch {
 		case danger && hovered:
 			b.Background(dangerHoverBg)
@@ -1528,7 +1985,7 @@ func (mw *miniWin) renderControlCardOverlay(c *ui.Context, cardW, cardH, anim fl
 			b.Background(surface)
 		}
 		b.Draw(func(p *ui.Painter, r ui.Rect) {
-			draw(p, r.X+r.W/2, r.Y+r.H/2, col)
+			draw(p, r.X+r.W/2, r.Y+r.H/2, col, hAnim, aAnim)
 		})
 		return b.Clicked()
 	}
@@ -1566,8 +2023,8 @@ func (mw *miniWin) renderControlCardOverlay(c *ui.Context, cardW, cardH, anim fl
 				mw.navigateFromDraft()
 			}
 			if mw.audible || mw.muted {
-				if navIconBtn("nav_mute", mw.muted, pg == nil, func(p *ui.Painter, cx, cy float32, col ui.Color) {
-					drawMiniIconAudio(p, cx, cy, col, mw.muted)
+				if navIconBtn("nav_mute", mw.muted, pg == nil, func(p *ui.Painter, cx, cy float32, col ui.Color, hAnim float32) {
+					drawMiniIconAudio(p, cx, cy, col, mw.muted, hAnim)
 				}) && pg != nil {
 					mw.muted = !mw.muted
 					pg.SetAudioMuted(mw.muted)
@@ -1578,20 +2035,31 @@ func (mw *miniWin) renderControlCardOverlay(c *ui.Context, cardW, cardH, anim fl
 			}
 		})
 
-		// Row 2: Pin (pushpin), Open in Default Browser, Minimize to Island, Close (icon-only).
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-			if actionIconBtn("act_pin", mw.alwaysOnTop, false, func(p *ui.Painter, cx, cy float32, col ui.Color) {
-				drawMiniIconPin(p, cx, cy, col, mw.alwaysOnTop)
+		// Row 2: Pin (pushpin), Open in Default Browser, Compact Mini-Window, Minimize to Island, Close (icon-only).
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+			if actionIconBtn("act_pin", mw.alwaysOnTop, false, func(p *ui.Painter, cx, cy float32, col ui.Color, hAnim, aAnim float32) {
+				drawMiniIconPin(p, cx, cy, col, mw.alwaysOnTop, hAnim, aAnim)
 			}) {
 				mw.toggleAlwaysOnTop()
 			}
-			if actionIconBtn("act_browser", false, false, drawMiniIconExternal) {
+			if actionIconBtn("act_browser", false, false, func(p *ui.Painter, cx, cy float32, col ui.Color, hAnim, _ float32) {
+				drawMiniIconExternal(p, cx, cy, col, hAnim)
+			}) {
 				mw.openInDefaultBrowser()
 			}
-			if actionIconBtn("act_minimize", false, false, drawMiniIconMinimize) {
+			if actionIconBtn("act_compact", false, false, func(p *ui.Painter, cx, cy float32, col ui.Color, hAnim, _ float32) {
+				drawMiniIconCompact(p, cx, cy, col, hAnim)
+			}) {
+				mw.enterCompactMode(false, nil)
+			}
+			if actionIconBtn("act_minimize", false, false, func(p *ui.Painter, cx, cy float32, col ui.Color, hAnim, _ float32) {
+				drawMiniIconMinimize(p, cx, cy, col, hAnim)
+			}) {
 				mw.minimizeToIsland()
 			}
-			if actionIconBtn("act_close", false, true, drawMiniIconClose) {
+			if actionIconBtn("act_close", false, true, func(p *ui.Painter, cx, cy float32, col ui.Color, hAnim, _ float32) {
+				drawMiniIconClose(p, cx, cy, col, hAnim)
+			}) {
 				mw.closeAnimated()
 			}
 		})
@@ -1634,156 +2102,7 @@ func (mw *miniWin) renderControlCardOverlay(c *ui.Context, cardW, cardH, anim fl
 	})
 }
 
-// --- New Mini-Window Activatable Quick Launcher Dialog ---
-
-type newMiniWinState struct {
-	input   string
-	ratioID string
-}
-
+// openNewLauncher opens a brand-new blank mini-window with our native New Tab page.
 func (m *miniWinManager) openNewLauncher() {
-	if m == nil || m.app == nil {
-		return
-	}
-	if !mygo.WebViewAvailable() {
-		m.app.showAgentToast("未检测到 WebView2 Runtime")
-		return
-	}
-	if m.launcherWin != nil && !m.launcherWin.IsDestroyed() {
-		m.launcherWin.Show()
-		m.launcherWin.Focus()
-		return
-	}
-	st := &newMiniWinState{
-		ratioID: m.app.cfg.MiniWinDefaultRatio,
-	}
-	pos := m.app.win.Bounds()
-	lw, lh := 430, 152
-	lx := pos.X + (width-lw)/2
-	ly := pos.Y + 62
-	if m.app.isBottomAnchoredNow(m.app.layout()) {
-		ly = pos.Y + height - lh - 62
-	}
-	wa := displayWorkAreaForPoint(pos.X+width/2, pos.Y+height/2)
-	clamped := clampMiniCardToWorkArea(miniRect{X: lx, Y: ly, W: lw, H: lh}, wa)
-
-	win := mygo.NewWindow(mygo.WindowOptions{
-		Title:         "新建网页小窗",
-		X:             clamped.X,
-		Y:             clamped.Y,
-		Width:         lw,
-		Height:        lh,
-		Frameless:     true,
-		AlwaysOnTop:   true,
-		DisableResize: true,
-		SkipTaskbar:   true,
-		Content:       ui.View(func(c *ui.Context) { m.renderNewLauncher(c, st) }),
-	})
-	win.OnClosed(func() {
-		if m.launcherWin == win {
-			m.launcherWin = nil
-		}
-	})
-	m.launcherWin = win
-	win.Show()
-	win.Focus()
-}
-
-func (m *miniWinManager) renderNewLauncher(c *ui.Context, st *newMiniWinState) {
-	if c.Shortcut(0, ui.KeyEscape) && m.launcherWin != nil {
-		m.launcherWin.Close()
-		return
-	}
-	dark := c.Theme().Dark
-	bg := ui.Hex("#1a1a1f")
-	stroke := ui.RGBA(255, 255, 255, 0.12)
-	sub := ui.Hex("#9a9aa4")
-	chipBg := ui.RGBA(255, 255, 255, 0.08)
-	chipHover := ui.RGBA(255, 255, 255, 0.14)
-	accent := ui.Hex("#f4f4f6")
-	accentSoft := ui.RGBA(255, 255, 255, 0.16)
-	if !dark {
-		bg = ui.Hex("#fbfbfc")
-		stroke = ui.RGBA(0, 0, 0, 0.12)
-		sub = ui.Hex("#666670")
-		chipBg = ui.RGBA(0, 0, 0, 0.06)
-		chipHover = ui.RGBA(0, 0, 0, 0.11)
-		accent = ui.Hex("#18181b")
-		accentSoft = ui.RGBA(0, 0, 0, 0.11)
-	}
-	c.Root().Background(bg)
-
-	launch := func(raw string) {
-		m.openURL(raw, st.ratioID)
-		if m.launcherWin != nil && !m.launcherWin.IsDestroyed() {
-			m.launcherWin.Close()
-		}
-	}
-
-	ui.Column(c).Fill().Background(bg).Border(1, stroke).Radius(12).Padding(12, 14).Gap(8).Children(func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).DragWindow().Children(func() {
-			ui.Text(c, "新建网页小窗").FontSize(12.5).Bold().TextColor(sub)
-			ui.Spacer(c)
-			for _, rp := range miniRatioPresets {
-				active := st.ratioID == rp.ID
-				b := ui.Row(c).Padding(2, 7).Radius(6).Cursor(ui.CursorPointer)
-				if active {
-					b.Background(accentSoft).Border(1, accent.Alpha(0.45))
-				} else if b.Hovered() {
-					b.Background(chipHover)
-				} else {
-					b.Background(chipBg)
-				}
-				col := sub
-				if active {
-					col = accent
-				}
-				b.Children(func() {
-					ui.Text(c, rp.Label).FontSize(10.5).Bold().TextColor(col)
-				})
-				if b.Clicked() {
-					st.ratioID = rp.ID
-					if m.launcherWin != nil {
-						m.launcherWin.Invalidate()
-					}
-				}
-			}
-		})
-
-		in := ui.TextInput(c, &st.input).FillWidth().Placeholder("输入网址（如 bilibili.com）或搜索词，回车打开…")
-		if in.Submitted() {
-			launch(st.input)
-		}
-
-		// Quick site chips + action buttons.
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-			sites := m.app.cfg.MiniWinQuickSites
-			for i, s := range sites {
-				if i >= 4 {
-					break
-				}
-				b := ui.Row(c).Padding(4, 9).Radius(8).Cursor(ui.CursorPointer)
-				if b.Hovered() {
-					b.Background(chipHover)
-				} else {
-					b.Background(chipBg)
-				}
-				b.Children(func() {
-					ui.Text(c, sanitizeSummary(s.Name, 10)).FontSize(11).TextColor(sub)
-				})
-				if b.Clicked() {
-					launch(s.URL)
-				}
-			}
-			ui.Spacer(c)
-			if ui.Button(c, "取消").Clicked() {
-				if m.launcherWin != nil {
-					m.launcherWin.Close()
-				}
-			}
-			if ui.PrimaryButton(c, "打开").Clicked() {
-				launch(st.input)
-			}
-		})
-	})
+	m.openNewTab()
 }

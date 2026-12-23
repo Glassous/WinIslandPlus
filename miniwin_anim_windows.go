@@ -45,18 +45,21 @@ func (mw *miniWin) syncInputRegion() {
 		Width:  mw.card.W,
 		Height: mw.card.H,
 	}
-	if mw.lastInputRect == cardR {
+	if mw.lastInputRect == cardR && mw.lastInputCompact == mw.compact {
 		return
 	}
 	mw.lastInputRect = cardR
-	handleR := mygo.Rectangle{
-		X:      miniShadowPad + (mw.card.W-miniHandleHitW)/2,
-		Y:      miniTopGutter - miniHandleHitH - 4,
-		Width:  miniHandleHitW,
-		Height: miniHandleHitH + 4,
-	}
+	mw.lastInputCompact = mw.compact
 	input := make([]mygo.Rectangle, 0, 48)
-	input = appendPillInput(input, handleR)
+	if !mw.compact {
+		handleR := mygo.Rectangle{
+			X:      miniShadowPad + (mw.card.W-miniHandleHitW)/2,
+			Y:      miniTopGutter - miniHandleHitH - 4,
+			Width:  miniHandleHitW,
+			Height: miniHandleHitH + 4,
+		}
+		input = appendPillInput(input, handleR)
+	}
 	input = appendPillInput(input, cardR)
 	mw.win.SetInputRegion(input)
 }
@@ -163,6 +166,10 @@ func (mw *miniWin) switchRatioAnimated(newRatioID string) {
 	target := calcMiniWinRatioSwitchBounds(mw.card, p.ID, wa)
 	mw.sizeTier = closestMiniSizeTier(p.ID, target.W)
 	mw.ratioMorphAt = time.Now()
+	if mw.isNewTab {
+		mw.ntpUserResized = true
+	}
+	mw.rememberSize(mw.ratioID, target.W, target.H)
 	mw.animateToCard(target, springMorph, false, 0, 0, func() {
 		mw.syncAdaptiveZoom()
 	})
@@ -181,6 +188,7 @@ func (mw *miniWin) switchSizeTierAnimated(sizeTier string) {
 	mw.sizeTier = sizeTier
 	wa := displayWorkAreaForCard(mw.card)
 	target := calcMiniWinSizeTierBounds(mw.card, mw.ratioID, sizeTier, wa)
+	mw.rememberSize(mw.ratioID, target.W, target.H)
 	mw.syncAdaptiveZoomForWidth(target.W)
 	mw.animateToCard(target, springMorph, false, 0, 0, func() {
 		mw.syncAdaptiveZoom()
@@ -191,14 +199,20 @@ func (mw *miniWin) switchSizeTierAnimated(sizeTier string) {
 }
 
 // settleAfterDrag applies gentle velocity projection and spring-clamps the card cleanly
-// inside the display's work area after the user releases a handle drag.
+// inside the display's work area after the user releases a drag (freely positioned, no corner lock).
 func (mw *miniWin) settleAfterDrag(vx, vy float64) {
 	// Light deceleration projection so flicks feel crisp without flying across the screen.
 	const projTime = 0.085
 	projX := mw.card.X + int(math.Round(vx*projTime))
 	projY := mw.card.Y + int(math.Round(vy*projTime))
 	wa := displayWorkAreaForPoint(projX+mw.card.W/2, projY+mw.card.H/2)
-	target := clampMiniCardToWorkArea(miniRect{X: projX, Y: projY, W: mw.card.W, H: mw.card.H}, wa)
+	cand := miniRect{X: projX, Y: projY, W: mw.card.W, H: mw.card.H}
+	var target miniRect
+	if mw.compact {
+		target = clampMiniCompactToWorkArea(cand, wa)
+	} else {
+		target = clampMiniCardToWorkArea(cand, wa)
+	}
 	if target == mw.card && math.Hypot(vx, vy) < 40 {
 		return
 	}
@@ -210,6 +224,81 @@ func (mw *miniWin) settleAfterDrag(vx, vy float64) {
 		vy *= scale
 	}
 	mw.animateToCard(target, springSnap, true, vx*0.45, vy*0.45, nil)
+}
+
+// enterCompactMode smoothly shrinks the mini-window into Android-style non-interactive compact mode.
+// When fromCorner is true, preCompactCard is preserved from the pre-resize dimensions and targetOverride
+// keeps the window cleanly anchored where the user snapped it.
+func (mw *miniWin) enterCompactMode(fromCorner bool, targetOverride *miniRect) {
+	if mw.compact || mw.closing || mw.win == nil || mw.win.IsDestroyed() {
+		return
+	}
+	mw.cardOpen = false
+	mw.stopDragWatch()
+	mw.cancelCornerResize()
+
+	wa := displayWorkAreaForCard(mw.card)
+	if !fromCorner {
+		mw.preCompactCard = mw.card
+	}
+	if mw.preCompactCard.W < miniMinContentW {
+		w, h := calcMiniWinCardSize(mw.ratioID, mw.sizeTier, wa)
+		mw.preCompactCard = miniRect{X: mw.card.X, Y: mw.card.Y, W: w, H: h}
+	}
+
+	var target miniRect
+	if targetOverride != nil && targetOverride.W > 0 && targetOverride.H > 0 {
+		target = clampMiniCompactToWorkArea(*targetOverride, wa)
+	} else {
+		target = calcMiniCompactCardCentered(mw.card, mw.ratioID, wa)
+	}
+
+	mw.compact = true
+	mw.compactHovered = false
+	mw.compactDragging = false
+	mw.syncInputRegion()
+	mw.syncAdaptiveZoomForWidth(target.W)
+	mw.animateToCard(target, springCompactEnter, false, 0, 0, func() {
+		mw.syncAdaptiveZoom()
+	})
+	mw.win.Invalidate()
+	if mw.mgr != nil {
+		mw.mgr.notifyIsland()
+	}
+}
+
+// expandFromCompactMode smoothly springs a compact mini-window back to its full interactive size
+// centered around its current free screen position.
+func (mw *miniWin) expandFromCompactMode() {
+	if !mw.compact || mw.closing || mw.win == nil || mw.win.IsDestroyed() {
+		return
+	}
+	mw.stopDragWatch()
+	mw.stopCompactWatch()
+	mw.cancelCornerResize()
+
+	wa := displayWorkAreaForCard(mw.card)
+	target := calcMiniExpandCardFromCompact(mw.card, mw.preCompactCard, mw.ratioID, wa)
+
+	mw.compact = false
+	mw.compactHovered = false
+	mw.compactDragging = false
+	mw.savedCard = target
+	mw.syncInputRegion()
+	mw.syncAdaptiveZoomForWidth(target.W)
+	mw.animateToCard(target, springCompactExpand, false, 0, 0, func() {
+		mw.syncAdaptiveZoom()
+		if mw.win != nil && !mw.win.IsDestroyed() {
+			mw.win.Focus()
+		}
+		if mw.webView != nil && !mw.webView.IsDestroyed() {
+			mw.webView.Focus()
+		}
+	})
+	mw.win.Invalidate()
+	if mw.mgr != nil {
+		mw.mgr.notifyIsland()
+	}
 }
 
 func (mw *miniWin) islandAnchorOffset() (float32, float32) {
@@ -240,6 +329,8 @@ func (mw *miniWin) minimizeToIsland() {
 		return
 	}
 	mw.cardOpen = false
+	mw.stopDragWatch()
+	mw.stopCompactWatch()
 	mw.cancelCornerResize()
 	mw.stopBoundsAnim()
 	mw.savedCard = mw.card
@@ -280,6 +371,9 @@ func (mw *miniWin) restoreFromIsland() {
 		return
 	}
 	if !mw.hidden && mw.visState == miniVisShown {
+		if mw.compact {
+			mw.expandFromCompactMode()
+		}
 		mw.focusWithPulse()
 		return
 	}
@@ -288,7 +382,11 @@ func (mw *miniWin) restoreFromIsland() {
 	if target.W <= 0 || target.H <= 0 {
 		target = mw.card
 	}
-	target = clampMiniCardToWorkArea(target, displayWorkAreaForCard(target))
+	if mw.compact {
+		target = clampMiniCompactToWorkArea(target, displayWorkAreaForCard(target))
+	} else {
+		target = clampMiniCardToWorkArea(target, displayWorkAreaForCard(target))
+	}
 	mw.card = target
 
 	dx, dy := mw.islandAnchorOffset()
@@ -336,8 +434,11 @@ func (mw *miniWin) closeAnimated() {
 	if mw.closing || mw.win == nil || mw.win.IsDestroyed() {
 		return
 	}
+	mw.rememberCurrentSize()
 	mw.closing = true
 	mw.cardOpen = false
+	mw.stopDragWatch()
+	mw.stopCompactWatch()
 	mw.cancelCornerResize()
 	mw.stopBoundsAnim()
 	if mw.hidden {
