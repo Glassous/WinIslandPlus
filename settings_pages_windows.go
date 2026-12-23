@@ -1451,7 +1451,7 @@ func (a *app) renderMiniWinPage(c *ui.Context, d *draft, th settingsTheme) {
 		})
 	})
 
-	stSection(c, th, "内置浏览器引擎与登录数据")
+	stSection(c, th, "内置浏览器引擎与网络代理")
 	stCard(c, th, func() {
 		wvStatus := "已就绪（WebView2）"
 		wvCol := th.accent
@@ -1462,6 +1462,12 @@ func (a *app) renderMiniWinPage(c *ui.Context, d *draft, th settingsTheme) {
 		stRow(c, th, "渲染引擎状态", func() {
 			ui.Text(c, wvStatus).FontSize(12).Bold().TextColor(wvCol)
 		})
+		stToggle(c, th, "默认接入系统代理（含关闭 QUIC 防卡顿）", &d.cfg.MiniWinUseSystemProxy)
+		stRow(c, th, "当前检测代理", func() {
+			ui.Text(c, sanitizeSummary(detectSystemProxy().summary(), 32)).FontSize(11.5).TextColor(th.textSecondary)
+		})
+		ui.Text(c, "开启后自动读取 Windows 系统代理或环境变量并接入 WebView2；修改代理开关在下次重启应用后生效。").
+			FontSize(11).TextColor(th.textSecondary)
 		stRow(c, th, "登录信息与站点数据", func() {
 			if ui.Button(c, "清除登录与缓存").Clicked() && a.miniWins != nil {
 				d.miniClearStatus = "正在清除…"

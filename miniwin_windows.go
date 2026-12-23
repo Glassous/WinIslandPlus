@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"image/color"
 	"math"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -16,6 +17,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 )
 
 type miniVisState int
@@ -29,12 +31,76 @@ const (
 )
 
 type miniWinManager struct {
-	app         *app
-	mu          sync.Mutex
-	session     *mygo.Session
-	nextID      int
-	windows     []*miniWin
-	launcherWin *mygo.Window
+	app          *app
+	mu           sync.Mutex
+	session      *mygo.Session
+	proxyEnvOnce sync.Once
+	nextID       int
+	windows      []*miniWin
+	launcherWin  *mygo.Window
+}
+
+func detectSystemProxy() miniSystemProxy {
+	if key, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Internet Settings`, registry.QUERY_VALUE); err == nil {
+		defer key.Close()
+		enabled, _, _ := key.GetIntegerValue("ProxyEnable")
+		server, _, _ := key.GetStringValue("ProxyServer")
+		bypass, _, _ := key.GetStringValue("ProxyOverride")
+		pac, _, _ := key.GetStringValue("AutoConfigURL")
+		server = strings.TrimSpace(server)
+		bypass = strings.TrimSpace(bypass)
+		pac = strings.TrimSpace(pac)
+		if enabled != 0 && server != "" {
+			return miniSystemProxy{Server: server, Bypass: bypass, Source: "系统代理"}
+		}
+		if pac != "" {
+			return miniSystemProxy{PacURL: pac, Source: "系统 PAC"}
+		}
+	}
+	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"} {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			bypass := strings.TrimSpace(os.Getenv("NO_PROXY"))
+			if bypass == "" {
+				bypass = strings.TrimSpace(os.Getenv("no_proxy"))
+			}
+			bypass = strings.ReplaceAll(bypass, ",", ";")
+			if bypass == "" {
+				bypass = "localhost;127.*;<local>"
+			}
+			return miniSystemProxy{Server: v, Bypass: bypass, Source: "环境变量"}
+		}
+	}
+	return miniSystemProxy{}
+}
+
+// ensureWebViewProxyEnv configures WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS once right before
+// WebView2 creates its browser environment so mini-windows pick up the Windows system proxy.
+func (m *miniWinManager) ensureWebViewProxyEnv() {
+	m.proxyEnvOnce.Do(func() {
+		existing := strings.TrimSpace(os.Getenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"))
+		low := strings.ToLower(existing)
+		if strings.Contains(low, "--proxy-server") || strings.Contains(low, "--proxy-pac-url") || strings.Contains(low, "--no-proxy-server") {
+			return
+		}
+		useSys := true
+		if m != nil && m.app != nil {
+			useSys = m.app.cfg.MiniWinUseSystemProxy
+		}
+		var proxyArgs string
+		if useSys {
+			proxyArgs = buildMiniProxyBrowserArgs(detectSystemProxy())
+		} else {
+			proxyArgs = "--no-proxy-server"
+		}
+		if proxyArgs == "" {
+			return
+		}
+		if existing != "" {
+			_ = os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", existing+" "+proxyArgs)
+		} else {
+			_ = os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", proxyArgs)
+		}
+	})
 }
 
 func newMiniWinManager(a *app) *miniWinManager {
@@ -245,6 +311,9 @@ func (m *miniWinManager) openURL(rawInput, ratioOverride string) {
 	prepareMiniWindow(win.NativeHandle())
 	mw.syncInputRegion()
 
+	// Configure Windows system proxy before WebView2 initializes its browser environment.
+	m.ensureWebViewProxyEnv()
+
 	initialMobile := effectiveMiniMobileUA(uaMode, ratioID)
 	initialUA := ""
 	if initialMobile {
@@ -404,41 +473,39 @@ func (mw *miniWin) showToast(msg string) {
 }
 
 // miniThinScrollbarScript forces a clean 5px rounded overlay-style scrollbar on all frames,
-// replacing Windows WebView2's bulky classic scrollbar while respecting sites that hide scrollbars.
+// replacing Windows WebView2's bulky classic scrollbar while staying lightweight and CSP-safe.
 const miniThinScrollbarScript = `(() => {
-  const ID = '__winisland_mini_scrollbar__';
-  const CSS = ` + "`" + `
-    html, body { scrollbar-width: auto; }
-    ::-webkit-scrollbar { width: 5px !important; height: 5px !important; background: transparent !important; }
-    ::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent !important; }
-    ::-webkit-scrollbar-button { display: none !important; width: 0 !important; height: 0 !important; }
-    ::-webkit-scrollbar-thumb {
-      background: rgba(132, 134, 146, 0.36) !important;
-      border-radius: 999px !important;
-      border: 1px solid transparent !important;
-      background-clip: content-box !important;
-    }
-    ::-webkit-scrollbar-thumb:hover { background: rgba(132, 134, 146, 0.68) !important; }
-    ::-webkit-scrollbar-thumb:active { background: rgba(132, 134, 146, 0.85) !important; }
-  ` + "`" + `;
-  const inject = () => {
-    if (document.getElementById(ID)) return;
-    const parent = document.head || document.documentElement;
-    if (!parent) return;
-    const st = document.createElement('style');
-    st.id = ID;
-    st.textContent = CSS;
-    parent.appendChild(st);
-  };
-  inject();
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', inject, { once: true });
-  }
   try {
-    const obs = new MutationObserver(() => {
-      if (document.documentElement && !document.getElementById(ID)) inject();
-    });
-    obs.observe(document.documentElement || document, { childList: true, subtree: false });
+    const ID = '__winisland_mini_scrollbar__';
+    const CSS = ` + "`" + `
+      html, body { scrollbar-width: auto; }
+      ::-webkit-scrollbar { width: 5px !important; height: 5px !important; background: transparent !important; }
+      ::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent !important; }
+      ::-webkit-scrollbar-button { display: none !important; width: 0 !important; height: 0 !important; }
+      ::-webkit-scrollbar-thumb {
+        background: rgba(132, 134, 146, 0.36) !important;
+        border-radius: 999px !important;
+        border: 1px solid transparent !important;
+        background-clip: content-box !important;
+      }
+      ::-webkit-scrollbar-thumb:hover { background: rgba(132, 134, 146, 0.68) !important; }
+      ::-webkit-scrollbar-thumb:active { background: rgba(132, 134, 146, 0.85) !important; }
+    ` + "`" + `;
+    const inject = () => {
+      try {
+        if (document.getElementById(ID)) return;
+        const parent = document.head || document.documentElement;
+        if (!parent) return;
+        const st = document.createElement('style');
+        st.id = ID;
+        st.textContent = CSS;
+        parent.appendChild(st);
+      } catch (_) {}
+    };
+    inject();
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', inject, { once: true });
+    }
   } catch (_) {}
 })();`
 
@@ -537,7 +604,6 @@ func (mw *miniWin) bindPageEvents(p *mygo.Page) {
 			}
 		}
 		mw.forceApplyZoom()
-		_, _ = p.Eval(miniThinScrollbarScript)
 		mw.loading = false
 		if mw.win != nil && !mw.win.IsDestroyed() {
 			mw.win.Invalidate()
@@ -643,15 +709,17 @@ func (mw *miniWin) bindPageEvents(p *mygo.Page) {
 				},
 			}
 		}
-		// Regular target="_blank" links stay inside this mini-window.
+		// Regular target="_blank" links stay inside this mini-window (dispatched async to avoid WebView2 COM re-entrancy).
 		if req.UserInitiated {
-			_ = p.LoadURL(req.URL)
+			go func(u string) {
+				_ = p.LoadURL(u)
+			}(req.URL)
 		}
 		return nil
 	})
 	p.OnRenderProcessGone(func(reason string) {
 		mw.showToast("页面进程已重启")
-		p.Reload()
+		go p.Reload()
 	})
 }
 
@@ -1003,9 +1071,9 @@ func (mw *miniWin) render(c *ui.Context) {
 	}
 	hudAnim := root.AnimateTo("resizeHud", hudTarget, ui.Snappy)
 
-	accent := ui.Hex("#6ee7b7")
+	accent := ui.Hex("#f4f4f6")
 	if !dark {
-		accent = ui.Hex("#059669")
+		accent = ui.Hex("#18181b")
 	}
 
 	// Subtle pulse glow when focused from the island.
@@ -1066,34 +1134,21 @@ func (mw *miniWin) render(c *ui.Context) {
 		}
 		pillAnim := hdr.AnimateTo("pillHot", hdrHot, ui.Snappy)
 		hdr.Draw(func(p *ui.Painter, r ui.Rect) {
-			// Frosted floating outer pill container with crisp inner grabber bar.
-			cw := 54 + 14*pillAnim
-			ch := 12 + 3*pillAnim
-			cx := r.X + (r.W-cw)/2
-			cy := r.Y + (r.H-ch)/2
-			capsuleR := rect(cx, cy, cw, ch)
-			p.Shadow(capsuleR, ch/2, 0, 2, 8, 0, ui.RGBA(0, 0, 0, 0.28+0.12*pillAnim))
-			bgCol := ui.RGBA(24, 24, 30, 0.78+0.16*pillAnim)
-			strokeCol := ui.RGBA(255, 255, 255, 0.16+0.14*pillAnim)
-			barCol := ui.RGBA(255, 255, 255, 0.56+0.34*pillAnim)
+			// Single minimalist borderless floating grabber pill above the window.
+			bw := 44 + 16*pillAnim
+			bh := 5.0 + 1.5*pillAnim
+			bx := r.X + (r.W-bw)/2
+			by := r.Y + (r.H-bh)/2 + 2
+			barR := rect(bx, by, bw, bh)
+			p.Shadow(barR, bh/2, 0, 1.5, 6, 0, ui.RGBA(0, 0, 0, 0.28+0.12*pillAnim))
+			barCol := ui.RGBA(235, 236, 244, 0.46+0.40*pillAnim)
 			if !dark {
-				bgCol = ui.RGBA(250, 250, 252, 0.86+0.12*pillAnim)
-				strokeCol = ui.RGBA(0, 0, 0, 0.12+0.10*pillAnim)
-				barCol = ui.RGBA(24, 24, 30, 0.42+0.36*pillAnim)
+				barCol = ui.RGBA(28, 28, 34, 0.36+0.36*pillAnim)
 			}
 			if mw.cardOpen {
-				barCol = accent.Alpha(0.95)
-				strokeCol = accent.Alpha(0.50)
+				barCol = accent.Alpha(0.94)
 			}
-			p.Fill(capsuleR, bgCol, ch/2)
-			p.Stroke(capsuleR, strokeCol, ch/2, 1)
-
-			// Centered inner handle bar (doubles as subtle loading progress bar while loading).
-			bw := 28 + 10*pillAnim
-			bh := float32(3.5)
-			bx := cx + (cw-bw)/2
-			by := cy + (ch-bh)/2
-			p.Fill(rect(bx, by, bw, bh), barCol, bh/2)
+			p.Fill(barR, barCol, bh/2)
 			if mw.loading {
 				el := time.Since(mw.loadStart).Seconds()
 				frac := float32(1 - math.Exp(-el*1.8))
@@ -1236,11 +1291,140 @@ func (mw *miniWin) renderCornerOverlays(c *ui.Context, cardW, cardH float32, acc
 	})
 }
 
+// --- Crisp Mathematically Centered Vector Icons for Control Card ---
+
+func drawMiniIconBack(p *ui.Painter, cx, cy float32, col ui.Color) {
+	var path ui.Path
+	path.MoveTo(cx+2.0, cy-4.5).LineTo(cx-2.4, cy).LineTo(cx+2.0, cy+4.5)
+	path.Cap(ui.RoundCap)
+	p.StrokePath(&path, 1.65, col)
+}
+
+func drawMiniIconForward(p *ui.Painter, cx, cy float32, col ui.Color) {
+	var path ui.Path
+	path.MoveTo(cx-2.0, cy-4.5).LineTo(cx+2.4, cy).LineTo(cx-2.0, cy+4.5)
+	path.Cap(ui.RoundCap)
+	p.StrokePath(&path, 1.65, col)
+}
+
+func drawMiniIconReload(p *ui.Painter, cx, cy float32, col ui.Color) {
+	strokeArc(p, cx, cy, 4.7, -50, 285, 1.55, col)
+	var arrow ui.Path
+	arrow.MoveTo(cx+1.6, cy-4.9).LineTo(cx+4.7, cy-4.4).LineTo(cx+4.2, cy-1.3)
+	arrow.Cap(ui.RoundCap)
+	p.StrokePath(&arrow, 1.5, col)
+}
+
+func drawMiniIconClose(p *ui.Painter, cx, cy float32, col ui.Color) {
+	var a, b ui.Path
+	a.MoveTo(cx-3.8, cy-3.8).LineTo(cx+3.8, cy+3.8)
+	a.Cap(ui.RoundCap)
+	b.MoveTo(cx+3.8, cy-3.8).LineTo(cx-3.8, cy+3.8)
+	b.Cap(ui.RoundCap)
+	p.StrokePath(&a, 1.6, col)
+	p.StrokePath(&b, 1.6, col)
+}
+
+func drawMiniIconPin(p *ui.Painter, cx, cy float32, col ui.Color, pinned bool) {
+	p.Transform(ui.Rotation(42), cx, cy, func() {
+		var body ui.Path
+		body.MoveTo(cx-2.6, cy-5.2).
+			LineTo(cx+2.6, cy-5.2).
+			LineTo(cx+2.1, cy-1.0).
+			LineTo(cx+3.8, cy+1.0).
+			LineTo(cx-3.8, cy+1.0).
+			LineTo(cx-2.1, cy-1.0).
+			Close()
+		if pinned {
+			p.FillPath(&body, col)
+		} else {
+			body.Cap(ui.RoundCap)
+			p.StrokePath(&body, 1.35, col)
+		}
+		var needle ui.Path
+		needle.MoveTo(cx, cy+1.2).LineTo(cx, cy+5.8)
+		needle.Cap(ui.RoundCap)
+		p.StrokePath(&needle, 1.5, col)
+	})
+}
+
+func drawMiniIconExternal(p *ui.Painter, cx, cy float32, col ui.Color) {
+	// Rounded box with open top-right corner.
+	var box ui.Path
+	box.MoveTo(cx-0.6, cy-4.4).
+		LineTo(cx-3.6, cy-4.4).
+		LineTo(cx-4.6, cy-3.4).
+		LineTo(cx-4.6, cy+3.6).
+		LineTo(cx-3.6, cy+4.6).
+		LineTo(cx+3.4, cy+4.6).
+		LineTo(cx+4.4, cy+3.6).
+		LineTo(cx+4.4, cy+0.6)
+	box.Cap(ui.RoundCap)
+	p.StrokePath(&box, 1.45, col)
+
+	// Diagonal arrow exiting top-right.
+	var shaft ui.Path
+	shaft.MoveTo(cx-0.6, cy+0.6).LineTo(cx+4.6, cy-4.6)
+	shaft.Cap(ui.RoundCap)
+	p.StrokePath(&shaft, 1.5, col)
+
+	var head ui.Path
+	head.MoveTo(cx+1.4, cy-4.6).LineTo(cx+4.6, cy-4.6).LineTo(cx+4.6, cy-1.4)
+	head.Cap(ui.RoundCap)
+	p.StrokePath(&head, 1.5, col)
+}
+
+func drawMiniIconMinimize(p *ui.Painter, cx, cy float32, col ui.Color) {
+	// Top capsule bar (Dynamic Island cue) + upward chevron below.
+	p.Fill(rect(cx-5.2, cy-4.6, 10.4, 2.2), col.Alpha(0.92), 1.1)
+	var chev ui.Path
+	chev.MoveTo(cx-3.4, cy+3.2).LineTo(cx, cy-0.2).LineTo(cx+3.4, cy+3.2)
+	chev.Cap(ui.RoundCap)
+	p.StrokePath(&chev, 1.6, col)
+}
+
+func drawMiniIconAudio(p *ui.Painter, cx, cy float32, col ui.Color, muted bool) {
+	var spk ui.Path
+	spk.MoveTo(cx-5.0, cy-2.0).
+		LineTo(cx-2.4, cy-2.0).
+		LineTo(cx+0.6, cy-4.4).
+		LineTo(cx+0.6, cy+4.4).
+		LineTo(cx-2.4, cy+2.0).
+		LineTo(cx-5.0, cy+2.0).
+		Close()
+	p.FillPath(&spk, col)
+	if muted {
+		var s1, s2 ui.Path
+		s1.MoveTo(cx+2.4, cy-2.2).LineTo(cx+5.6, cy+2.2)
+		s1.Cap(ui.RoundCap)
+		s2.MoveTo(cx+5.6, cy-2.2).LineTo(cx+2.4, cy+2.2)
+		s2.Cap(ui.RoundCap)
+		p.StrokePath(&s1, 1.45, col)
+		p.StrokePath(&s2, 1.45, col)
+	} else {
+		strokeArc(p, cx+1.0, cy, 3.0, -45, 90, 1.4, col)
+		strokeArc(p, cx+1.0, cy, 5.2, -48, 96, 1.3, col.Alpha(0.65))
+	}
+}
+
+func miniRatioThumbnailSize(rp miniRatioPreset) (float32, float32) {
+	const maxW = 28.0
+	const maxH = 21.0
+	r := rp.ratio()
+	w := maxW
+	h := w / r
+	if h > maxH {
+		h = maxH
+		w = h * r
+	}
+	return float32(w), float32(h)
+}
+
 func (mw *miniWin) renderControlCardOverlay(c *ui.Context, cardW, cardH, anim float32, dark bool, accent ui.Color) {
 	// Soft backdrop scrim over the full borderless rounded webpage card.
 	scrim := ui.Box(c).Absolute().Left(0).Top(0).Size(cardW, cardH).
 		Radius(miniCornerRadius).
-		Background(ui.RGBA(0, 0, 0, 0.34*anim))
+		Background(ui.RGBA(0, 0, 0, 0.36*anim))
 	if !mw.cardOpen {
 		scrim.PassThrough()
 	} else if scrim.Clicked() {
@@ -1248,33 +1432,35 @@ func (mw *miniWin) renderControlCardOverlay(c *ui.Context, cardW, cardH, anim fl
 		mw.win.Invalidate()
 	}
 
-	// Floating card geometry anchored right beneath the external top handle.
-	panelW := min(cardW-20, float32(344))
-	if panelW < 236 {
-		panelW = max(200, cardW-12)
+	// Wider, refined floating card anchored right beneath the external top handle.
+	panelW := min(cardW-24, float32(436))
+	if panelW < 248 {
+		panelW = max(210, cardW-12)
 	}
 	panelX := (cardW - panelW) / 2
-	panelY := float32(10)
+	panelY := float32(12)
 
-	bg := ui.Hex("#1b1b20")
-	surface := ui.RGBA(255, 255, 255, 0.07)
-	surfaceHover := ui.RGBA(255, 255, 255, 0.13)
-	stroke := ui.RGBA(255, 255, 255, 0.12)
-	txtMain := ui.Hex("#f5f5f7")
-	txtSub := ui.RGBA(255, 255, 255, 0.62)
-	accentSoft := ui.RGBA(110, 231, 183, 0.18)
-	dangerBg := ui.RGBA(239, 68, 68, 0.16)
-	dangerFg := ui.Hex("#fca5a5")
+	bg := ui.RGBA(22, 22, 26, 0.96)
+	surface := ui.RGBA(255, 255, 255, 0.06)
+	surfaceHover := ui.RGBA(255, 255, 255, 0.12)
+	surfaceActive := ui.RGBA(255, 255, 255, 0.16)
+	stroke := ui.RGBA(255, 255, 255, 0.11)
+	activeStroke := ui.RGBA(255, 255, 255, 0.30)
+	txtMain := ui.Hex("#f4f4f6")
+	txtMuted := ui.RGBA(255, 255, 255, 0.45)
+	dangerHoverBg := ui.RGBA(239, 68, 68, 0.18)
+	dangerHoverFg := ui.Hex("#f87171")
 	if !dark {
-		bg = ui.Hex("#fcfcfd")
-		surface = ui.RGBA(0, 0, 0, 0.05)
-		surfaceHover = ui.RGBA(0, 0, 0, 0.10)
-		stroke = ui.RGBA(0, 0, 0, 0.10)
+		bg = ui.RGBA(252, 252, 254, 0.97)
+		surface = ui.RGBA(0, 0, 0, 0.045)
+		surfaceHover = ui.RGBA(0, 0, 0, 0.09)
+		surfaceActive = ui.RGBA(0, 0, 0, 0.12)
+		stroke = ui.RGBA(0, 0, 0, 0.09)
+		activeStroke = ui.RGBA(0, 0, 0, 0.24)
 		txtMain = ui.Hex("#18181b")
-		txtSub = ui.RGBA(0, 0, 0, 0.56)
-		accentSoft = ui.RGBA(5, 150, 105, 0.13)
-		dangerBg = ui.RGBA(220, 38, 38, 0.10)
-		dangerFg = ui.Hex("#dc2626")
+		txtMuted = ui.RGBA(0, 0, 0, 0.40)
+		dangerHoverBg = ui.RGBA(220, 38, 38, 0.12)
+		dangerHoverFg = ui.Hex("#dc2626")
 	}
 
 	sc := 0.90 + 0.10*anim
@@ -1282,11 +1468,11 @@ func (mw *miniWin) renderControlCardOverlay(c *ui.Context, cardW, cardH, anim fl
 
 	card := ui.Column(c).Absolute().
 		Left(panelX).Top(panelY).Width(panelW).
-		Radius(16).
+		Radius(18).
 		Background(bg).
 		Border(1, stroke).
-		Shadow(0, 10, 24, 0, ui.RGBA(0, 0, 0, 0.32*anim)).
-		Padding(11, 12).Gap(9).
+		Shadow(0, 12, 28, 0, ui.RGBA(0, 0, 0, 0.36*anim)).
+		Padding(12, 14).Gap(10).
 		Translate(0, ty).
 		Scale(sc, sc).
 		Opacity(anim)
@@ -1294,57 +1480,55 @@ func (mw *miniWin) renderControlCardOverlay(c *ui.Context, cardW, cardH, anim fl
 		card.PassThrough()
 	}
 
-	iconBtn := func(label string, active, disabled bool) bool {
-		b := ui.Row(c).Size(26, 26).Radius(8).AlignItems(ui.Center).Justify(ui.Center)
+	// Mathematically centered square vector icon button for Row 1.
+	navIconBtn := func(key string, active, disabled bool, draw func(p *ui.Painter, cx, cy float32, col ui.Color)) bool {
+		b := ui.Box(c.Key(key)).Size(30, 30).Radius(9)
 		if !disabled {
 			b.Cursor(ui.CursorPointer)
 		}
-		if active {
-			b.Background(accentSoft).Border(1, accent.Alpha(0.45))
-		} else if !disabled && b.Hovered() {
-			b.Background(surfaceHover)
-		} else {
-			b.Background(surface)
-		}
-		col := txtMain
-		if active {
-			col = accent
-		} else if disabled {
-			col = txtSub.Alpha(0.42)
-		}
-		b.Children(func() {
-			ui.Text(c, label).FontSize(12.5).Bold().TextColor(col)
-		})
-		return !disabled && b.Clicked()
-	}
-
-	chipBtn := func(label string, active, danger bool, grow bool) bool {
-		b := ui.Row(c).Height(26).Padding(0, 8).Radius(8).AlignItems(ui.Center).Justify(ui.Center).Cursor(ui.CursorPointer)
-		if grow {
-			b.Grow(1)
-		}
+		hovered := !disabled && b.Hovered()
 		switch {
-		case danger:
-			if b.Hovered() {
-				b.Background(dangerBg.Alpha(1.4))
-			} else {
-				b.Background(dangerBg)
-			}
 		case active:
-			b.Background(accentSoft).Border(1, accent.Alpha(0.45))
-		case b.Hovered():
+			b.Background(surfaceActive).Border(1, activeStroke)
+		case hovered:
 			b.Background(surfaceHover)
 		default:
 			b.Background(surface)
 		}
-		col := txtMain
-		if danger {
-			col = dangerFg
-		} else if active {
-			col = accent
+		col := txtMain.Alpha(0.86)
+		if active {
+			col = txtMain
+		} else if disabled {
+			col = txtMuted.Alpha(0.55)
+		} else if hovered {
+			col = txtMain
 		}
-		b.Children(func() {
-			ui.Text(c, label).FontSize(11).Bold().TextColor(col)
+		b.Draw(func(p *ui.Painter, r ui.Rect) {
+			draw(p, r.X+r.W/2, r.Y+r.H/2, col)
+		})
+		return !disabled && b.Clicked()
+	}
+
+	// Equal-width pure vector icon button for Row 2.
+	actionIconBtn := func(key string, active, danger bool, draw func(p *ui.Painter, cx, cy float32, col ui.Color)) bool {
+		b := ui.Box(c.Key(key)).Grow(1).Height(34).Radius(10).Cursor(ui.CursorPointer)
+		hovered := b.Hovered()
+		col := txtMain.Alpha(0.80)
+		switch {
+		case danger && hovered:
+			b.Background(dangerHoverBg)
+			col = dangerHoverFg
+		case active:
+			b.Background(surfaceActive).Border(1, activeStroke)
+			col = txtMain
+		case hovered:
+			b.Background(surfaceHover)
+			col = txtMain
+		default:
+			b.Background(surface)
+		}
+		b.Draw(func(p *ui.Painter, r ui.Rect) {
+			draw(p, r.X+r.W/2, r.Y+r.H/2, col)
 		})
 		return b.Clicked()
 	}
@@ -1357,19 +1541,19 @@ func (mw *miniWin) renderControlCardOverlay(c *ui.Context, cardW, cardH, anim fl
 	canFwd := pg != nil && pg.CanGoForward()
 
 	card.Children(func() {
-		// Row 1: Browser navigation + editable URL bar.
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(5).Children(func() {
-			if iconBtn("‹", false, !canBack) && pg != nil {
+		// Row 1: Back, Forward, Reload/Stop, Address Bar (+ Mute when audible).
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+			if navIconBtn("nav_back", false, !canBack, drawMiniIconBack) && pg != nil {
 				pg.GoBack()
 			}
-			if iconBtn("›", false, !canFwd) && pg != nil {
+			if navIconBtn("nav_fwd", false, !canFwd, drawMiniIconForward) && pg != nil {
 				pg.GoForward()
 			}
-			relLbl := "↻"
+			reloadDraw := drawMiniIconReload
 			if mw.loading {
-				relLbl = "✕"
+				reloadDraw = drawMiniIconClose
 			}
-			if iconBtn(relLbl, false, pg == nil) && pg != nil {
+			if navIconBtn("nav_reload", false, pg == nil, reloadDraw) && pg != nil {
 				if mw.loading {
 					pg.Stop()
 					mw.loading = false
@@ -1382,11 +1566,9 @@ func (mw *miniWin) renderControlCardOverlay(c *ui.Context, cardW, cardH, anim fl
 				mw.navigateFromDraft()
 			}
 			if mw.audible || mw.muted {
-				muteLbl := "🔊"
-				if mw.muted {
-					muteLbl = "🔇"
-				}
-				if iconBtn(muteLbl, mw.muted, pg == nil) && pg != nil {
+				if navIconBtn("nav_mute", mw.muted, pg == nil, func(p *ui.Painter, cx, cy float32, col ui.Color) {
+					drawMiniIconAudio(p, cx, cy, col, mw.muted)
+				}) && pg != nil {
 					mw.muted = !mw.muted
 					pg.SetAudioMuted(mw.muted)
 					if mw.mgr != nil {
@@ -1396,85 +1578,57 @@ func (mw *miniWin) renderControlCardOverlay(c *ui.Context, cardW, cardH, anim fl
 			}
 		})
 
-		// Row 2: Aspect ratio selector (landscape-first + portrait toggle, full spring transition).
-		ui.Column(c).FillWidth().Gap(4).Children(func() {
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "固定比例").FontSize(10.5).Bold().TextColor(txtSub)
-				ui.Spacer(c)
-				ui.Text(c, "长按四角可等比缩放").FontSize(10).TextColor(txtSub.Alpha(0.75))
-			})
-			ui.Row(c).FillWidth().Gap(5).Children(func() {
-				for _, rp := range miniRatioPresets {
-					lbl := rp.Label
-					if rp.Portrait {
-						lbl += " 竖"
-					}
-					if chipBtn(lbl, mw.ratioID == rp.ID, false, true) {
-						mw.switchRatioAnimated(rp.ID)
-					}
-				}
-			})
-		})
-
-		// Row 3: Size tier presets + adaptive zoom fine-tuning.
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(5).Children(func() {
-			ui.Text(c, "尺寸").FontSize(10.5).Bold().TextColor(txtSub).Width(28)
-			for _, tier := range miniSizeTiers {
-				if chipBtn(tier, mw.sizeTier == tier, false, true) {
-					mw.switchSizeTierAnimated(tier)
-				}
-			}
-			curZoomPct := int(math.Round(mw.effectiveZoomForWidth(mw.card.W) * 100))
-			if iconBtn("−", false, false) {
-				mw.adjustZoomOffset(-0.08)
-			}
-			zLbl := fmt.Sprintf("%d%%", curZoomPct)
-			if mw.zoomOffset == 0 {
-				zLbl = fmt.Sprintf("自动%d%%", curZoomPct)
-			}
-			if chipBtn(zLbl, mw.zoomOffset != 0, false, false) {
-				mw.adjustZoomOffset(0)
-			}
-			if iconBtn("+", false, false) {
-				mw.adjustZoomOffset(0.08)
-			}
-		})
-
-		// Row 4: Quick screen position slots (60fps spring fly-to animation).
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(4).Children(func() {
-			ui.Text(c, "位置").FontSize(10.5).Bold().TextColor(txtSub).Width(28)
-			for _, sl := range miniSlots {
-				if chipBtn(sl.Label, false, false, true) {
-					mw.moveToSlot(sl.ID)
-				}
-			}
-		})
-
-		// Divider
-		ui.Box(c).FillWidth().Height(1).Background(stroke)
-
-		// Row 5: Pin, UA mode, Open in default browser, Minimize to island, Close.
-		ui.Row(c).FillWidth().Gap(5).Children(func() {
-			pinLbl := "置顶"
-			if mw.alwaysOnTop {
-				pinLbl = "已置顶"
-			}
-			if chipBtn(pinLbl, mw.alwaysOnTop, false, true) {
+		// Row 2: Pin (pushpin), Open in Default Browser, Minimize to Island, Close (icon-only).
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+			if actionIconBtn("act_pin", mw.alwaysOnTop, false, func(p *ui.Painter, cx, cy float32, col ui.Color) {
+				drawMiniIconPin(p, cx, cy, col, mw.alwaysOnTop)
+			}) {
 				mw.toggleAlwaysOnTop()
 			}
-			if chipBtn("视图:"+mw.uaMode, mw.uaMode != miniUAModes[0], false, true) {
-				mw.cycleUAMode()
-			}
-			if chipBtn("浏览器", false, false, true) {
+			if actionIconBtn("act_browser", false, false, drawMiniIconExternal) {
 				mw.openInDefaultBrowser()
 			}
-		})
-		ui.Row(c).FillWidth().Gap(5).Children(func() {
-			if chipBtn("收起到岛", false, false, true) {
+			if actionIconBtn("act_minimize", false, false, drawMiniIconMinimize) {
 				mw.minimizeToIsland()
 			}
-			if chipBtn("关闭小窗", false, true, true) {
+			if actionIconBtn("act_close", false, true, drawMiniIconClose) {
 				mw.closeAnimated()
+			}
+		})
+
+		// Row 3: 4 true-proportion wireframe ratio tiles (no label row, no numbers).
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+			for _, rp := range miniRatioPresets {
+				preset := rp
+				active := mw.ratioID == preset.ID
+				tile := ui.Box(c.Key("ratio_"+preset.ID)).Grow(1).Height(38).Radius(10).Cursor(ui.CursorPointer)
+				hovered := tile.Hovered()
+				switch {
+				case active:
+					tile.Background(surfaceActive).Border(1, activeStroke)
+				case hovered:
+					tile.Background(surfaceHover)
+				default:
+					tile.Background(surface)
+				}
+				tile.Draw(func(p *ui.Painter, r ui.Rect) {
+					fw, fh := miniRatioThumbnailSize(preset)
+					fx := r.X + (r.W-fw)/2
+					fy := r.Y + (r.H-fh)/2
+					fr := rect(fx, fy, fw, fh)
+					if active {
+						p.Fill(fr, txtMain.Alpha(0.14), 3.5)
+						p.Stroke(fr, txtMain.Alpha(0.95), 3.5, 1.55)
+					} else if hovered {
+						p.Fill(fr, txtMain.Alpha(0.06), 3.5)
+						p.Stroke(fr, txtMain.Alpha(0.76), 3.5, 1.35)
+					} else {
+						p.Stroke(fr, txtMain.Alpha(0.45), 3.5, 1.25)
+					}
+				})
+				if tile.Clicked() {
+					mw.switchRatioAnimated(preset.ID)
+				}
 			}
 		})
 	})
@@ -1546,16 +1700,16 @@ func (m *miniWinManager) renderNewLauncher(c *ui.Context, st *newMiniWinState) {
 	sub := ui.Hex("#9a9aa4")
 	chipBg := ui.RGBA(255, 255, 255, 0.08)
 	chipHover := ui.RGBA(255, 255, 255, 0.14)
-	accent := ui.Hex("#6ee7b7")
-	accentSoft := ui.RGBA(110, 231, 183, 0.18)
+	accent := ui.Hex("#f4f4f6")
+	accentSoft := ui.RGBA(255, 255, 255, 0.16)
 	if !dark {
 		bg = ui.Hex("#fbfbfc")
 		stroke = ui.RGBA(0, 0, 0, 0.12)
 		sub = ui.Hex("#666670")
 		chipBg = ui.RGBA(0, 0, 0, 0.06)
 		chipHover = ui.RGBA(0, 0, 0, 0.11)
-		accent = ui.Hex("#059669")
-		accentSoft = ui.RGBA(5, 150, 105, 0.13)
+		accent = ui.Hex("#18181b")
+		accentSoft = ui.RGBA(0, 0, 0, 0.11)
 	}
 	c.Root().Background(bg)
 

@@ -486,6 +486,54 @@ func isOAuthOrPopupURL(rawURL string) bool {
 	return false
 }
 
+// miniSystemProxy describes the detected Windows system or environment proxy.
+type miniSystemProxy struct {
+	Server string
+	Bypass string
+	PacURL string
+	Source string
+}
+
+func (p miniSystemProxy) summary() string {
+	switch {
+	case p.Server != "":
+		return p.Server + "（" + p.Source + "）"
+	case p.PacURL != "":
+		return "PAC（" + p.Source + "）"
+	default:
+		return "未开启（跟随系统直连 / TUN）"
+	}
+}
+
+func quoteBrowserArgVal(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return ""
+	}
+	if strings.ContainsAny(v, " \t\"") {
+		return `"` + strings.ReplaceAll(v, `"`, `\"`) + `"`
+	}
+	return v
+}
+
+// buildMiniProxyBrowserArgs formats Chromium/WebView2 command-line flags for the detected proxy.
+// Includes --disable-quic when a manual/PAC proxy is active so sites like GitHub do not stall on UDP HTTP/3.
+func buildMiniProxyBrowserArgs(p miniSystemProxy) string {
+	var parts []string
+	switch {
+	case strings.TrimSpace(p.Server) != "":
+		parts = append(parts, "--proxy-server="+quoteBrowserArgVal(p.Server))
+		if b := strings.TrimSpace(p.Bypass); b != "" {
+			parts = append(parts, "--proxy-bypass-list="+quoteBrowserArgVal(b))
+		}
+		parts = append(parts, "--disable-quic")
+	case strings.TrimSpace(p.PacURL) != "":
+		parts = append(parts, "--proxy-pac-url="+quoteBrowserArgVal(p.PacURL))
+		parts = append(parts, "--disable-quic")
+	}
+	return strings.Join(parts, " ")
+}
+
 // --- Exact Analytic 2nd-Order Spring Physics Solver ---
 
 type springParams struct {

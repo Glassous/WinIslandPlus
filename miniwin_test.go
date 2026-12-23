@@ -198,3 +198,21 @@ func TestMiniAdaptiveZoom(t *testing.T) {
 		t.Fatalf("mobile 420px adaptive zoom = %.2f, want 1.00", z)
 	}
 }
+
+func TestBuildMiniProxyBrowserArgs(t *testing.T) {
+	got := buildMiniProxyBrowserArgs(miniSystemProxy{
+		Server: "127.0.0.1:7897",
+		Bypass: "localhost;127.*;<local>",
+		Source: "系统代理",
+	})
+	want := "--proxy-server=127.0.0.1:7897 --proxy-bypass-list=localhost;127.*;<local> --disable-quic"
+	if got != want {
+		t.Fatalf("manual proxy args = %q, want %q", got, want)
+	}
+	if pac := buildMiniProxyBrowserArgs(miniSystemProxy{PacURL: "http://127.0.0.1:7897/pac"}); pac != "--proxy-pac-url=http://127.0.0.1:7897/pac --disable-quic" {
+		t.Fatalf("pac proxy args = %q", pac)
+	}
+	if empty := buildMiniProxyBrowserArgs(miniSystemProxy{}); empty != "" {
+		t.Fatalf("expected empty args when no proxy active, got %q", empty)
+	}
+}

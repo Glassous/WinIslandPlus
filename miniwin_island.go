@@ -119,28 +119,28 @@ func (a *app) drawMiniWinIsland(p *ui.Painter, r ui.Rect, rad, mm float32, cfg c
 				cx := r.X + r.W/2
 				col := th.text.Alpha(0.86 * alpha)
 				if cnt > 0 {
-					col = th.mint.Alpha(alpha)
+					col = th.text.Alpha(alpha)
 				}
 				drawMiniWinGlyph(p, cx, cy, 13.5, col)
 				if cnt > 0 {
 					// Tiny count dot at top-right when narrowed to icon width.
-					p.Fill(rect(cx+6, cy-8, 5, 5), th.mint.Alpha(alpha), 2.5)
+					p.Fill(rect(cx+6, cy-8, 5, 5), th.text.Alpha(0.92*alpha), 2.5)
 				}
 				return
 			}
 			// Icon on left + crisp count badge on right.
 			iconCX := r.X + 17
-			drawMiniWinGlyph(p, iconCX, cy, 13.5, th.mint.Alpha(alpha))
+			drawMiniWinGlyph(p, iconCX, cy, 13.5, th.text.Alpha(0.94*alpha))
 			cntStr := fmt.Sprintf("%d", cnt)
 			bw := max(float32(18), measure(p, cntStr, 11)+10)
 			bh := float32(18)
 			bx := r.X + r.W - bw - 8
 			by := cy - bh/2
-			badgeBg := th.mint.Alpha(0.18 * alpha)
-			badgeFg := th.mint.Alpha(alpha)
+			badgeBg := th.tint.Alpha(0.18 * alpha)
+			badgeFg := th.text.Alpha(0.95 * alpha)
 			if !anyVis {
-				badgeBg = th.tint.Alpha(0.12 * alpha)
-				badgeFg = th.text.Alpha(0.75 * alpha)
+				badgeBg = th.tint.Alpha(0.10 * alpha)
+				badgeFg = th.text.Alpha(0.68 * alpha)
 			}
 			p.Fill(rect(bx, by, bw, bh), badgeBg, 9)
 			tw := measure(p, cntStr, 11)
@@ -157,7 +157,7 @@ func (a *app) drawMiniWinIsland(p *ui.Painter, r ui.Rect, rad, mm float32, cfg c
 		x, y, w, h := r.X, r.Y, r.W, r.H
 
 		// Header row.
-		drawMiniWinGlyph(p, x+22, y+21, 13, th.mint.Alpha(alpha))
+		drawMiniWinGlyph(p, x+22, y+21, 13, th.text.Alpha(0.92*alpha))
 		p.Text(x+35, y+13.5, "网页小窗", 12.5, th.text.Alpha(0.94*alpha))
 		cntLbl := fmt.Sprintf("%d / %d", cnt, miniMaxWindows)
 		cw := measure(p, cntLbl, 10.5) + 12
@@ -170,9 +170,9 @@ func (a *app) drawMiniWinIsland(p *ui.Painter, r ui.Rect, rad, mm float32, cfg c
 		newLbl := "+ 新建"
 		newW := measure(p, newLbl, 11) + 18
 		newR := rect(rightX-newW, y+10, newW, 23)
-		p.Fill(newR, th.mint.Alpha(a.miniWinBtnBg("new", 0.18)*alpha), 11.5)
-		p.Stroke(newR, th.mint.Alpha(0.35*alpha), 11.5, 1)
-		p.Text(newR.X+(newR.W-measure(p, newLbl, 11))/2, newR.Y+4.5, newLbl, 11, th.mint.Alpha(alpha))
+		p.Fill(newR, th.tint.Alpha(a.miniWinBtnBg("new", 0.16)*alpha), 11.5)
+		p.Stroke(newR, th.tint.Alpha(0.28*alpha), 11.5, 1)
+		p.Text(newR.X+(newR.W-measure(p, newLbl, 11))/2, newR.Y+4.5, newLbl, 11, th.text.Alpha(0.95*alpha))
 		hits = append(hits, miniWinActionHit{kind: "new", rect: newR})
 		rightX = newR.X - 6
 
@@ -232,9 +232,9 @@ func (a *app) drawMiniWinIsland(p *ui.Painter, r ui.Rect, rad, mm float32, cfg c
 				p.Fill(rowR, th.tint.Alpha(bgA*alpha), 9)
 
 				// Status dot.
-				dotCol := th.mint
+				dotCol := th.text.Alpha(0.85)
 				if mw.hidden {
-					dotCol = th.textSub
+					dotCol = th.textSub.Alpha(0.6)
 				} else if mw.audible && !mw.muted {
 					dotCol = ui.Hex("#60a5fa")
 				}
@@ -251,8 +251,8 @@ func (a *app) drawMiniWinIsland(p *ui.Painter, r ui.Rect, rad, mm float32, cfg c
 					bg := th.tint.Alpha(a.miniWinBtnBg(k, 0.08) * alpha)
 					fg := th.text.Alpha(0.84 * alpha)
 					if active {
-						bg = th.mint.Alpha(a.miniWinBtnBg(k, 0.18) * alpha)
-						fg = th.mint.Alpha(alpha)
+						bg = th.tint.Alpha(a.miniWinBtnBg(k, 0.22) * alpha)
+						fg = th.text.Alpha(alpha)
 					} else if danger {
 						bg = th.err.Alpha(a.miniWinBtnBg(k, 0.14) * alpha)
 						fg = th.err.Alpha(alpha)

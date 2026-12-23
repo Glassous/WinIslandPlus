@@ -183,6 +183,8 @@ type config struct {
 	MiniWinDefaultRatio                                                          string
 	MiniWinDefaultSize                                                           string
 	MiniWinDefaultTopmost                                                        bool
+	MiniWinUseSystemProxy                                                        bool
+	MiniWinProxyInit                                                             bool
 	MiniWinDefaultUAMode                                                         string
 	MiniWinSearchEngine                                                          string
 	MiniWinQuickSites                                                            []miniWinSite
@@ -283,6 +285,8 @@ func defaultConfig() config {
 		MiniWinDefaultRatio:      miniRatioPresets[0].ID,
 		MiniWinDefaultSize:       miniSizeTiers[1],
 		MiniWinDefaultTopmost:    true,
+		MiniWinUseSystemProxy:    true,
+		MiniWinProxyInit:         true,
 		MiniWinDefaultUAMode:     miniUAModes[0],
 		MiniWinSearchEngine:      miniSearchEngines[0],
 		MiniWinQuickSites:        defaultMiniWinSites(),
@@ -439,6 +443,10 @@ func normalizeConfig(cfg *config) {
 		cfg.MiniWinDefaultTopmost = true
 		cfg.MiniWinInit = true
 	}
+	if !cfg.MiniWinProxyInit {
+		cfg.MiniWinUseSystemProxy = true
+		cfg.MiniWinProxyInit = true
+	}
 	cfg.MiniWinDefaultRatio = miniRatioPresetByID(cfg.MiniWinDefaultRatio).ID
 	if !containsStr(miniSizeTiers, cfg.MiniWinDefaultSize) {
 		cfg.MiniWinDefaultSize = miniSizeTiers[1]
@@ -467,6 +475,7 @@ func load() (config, error) {
 		// default marker skip timing migration for existing installations.
 		cfg.CaptionPerfV3 = false
 		cfg.MiniWinInit = false
+		cfg.MiniWinProxyInit = false
 		e = json.Unmarshal(b, &cfg)
 	}
 	normalizeConfig(&cfg)
